@@ -37,6 +37,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     private var pipelineTask: Task<Void, Never>?
     private var legibleOutput: AVPlayerItemLegibleOutput?
     private var vodTimeObserver: Any?
+    private var vodScrubTask: Task<Void, Never>?
+    private var isRebufferingVODScrub: Bool = false
     private var hlsWatchdogTask: Task<Void, Never>?
     private var pendingFlushTask: Task<Void, Never>?
     private var interruptionObserver: NSObjectProtocol?
@@ -245,6 +247,10 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         hlsWatchdogTask?.cancel()
         hlsWatchdogTask = nil
 
+        vodScrubTask?.cancel()
+        vodScrubTask = nil
+        isRebufferingVODScrub = false
+
         pendingFlushTask?.cancel()
         pendingFlushTask = nil
 
@@ -311,6 +317,9 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     /// Jumps playback directly to a tapped transcript cue (supported on non-live VODs).
     func seekToCue(_ cue: SubtitleCue) {
         guard let source = currentSource, !source.isLive, let viewer = player else { return }
+        vodScrubTask?.cancel()
+        vodScrubTask = nil
+        isRebufferingVODScrub = false
         let targetSec: Double
         if source.kind == .directMedia {
             targetSec = max(0, Double(cue.startPTS90k) / 90000.0)
@@ -325,10 +334,24 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         if let scout = vodScout {
             clearPendingTranscriptBuffers()
             let lead = activeSettings?.delaySeconds ?? 10.0
-            scout.seek(toSeconds: targetSec + min(lead, 4.0))
+            scout.seek(toSeconds: targetSec + lead)
+            scout.setRate(1.0)
             scout.resume()
         }
+        state = .playing
+        viewer.play()
         log("已點擊逐字稿跳轉至 \(cue.formattedElapsed)")
+    }
+
+    func skipCurrentBuffering() {
+        guard currentSource?.kind == .directMedia, isRebufferingVODScrub else { return }
+        vodScrubTask?.cancel()
+        vodScrubTask = nil
+        isRebufferingVODScrub = false
+        state = .playing
+        vodScout?.setRate(1.15)
+        player?.play()
+        log("已略過等待，超前軌將以 1.15x 自動補回延遲緩衝")
     }
 
     private func clearPendingTranscriptBuffers() {
@@ -750,8 +773,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 self.activeCueID = nil
             }
 
-            // 2. Keep Scout Player synced with Viewer Player's play/pause & big scrub seeks
-            guard let scout = self.vodScout else { return }
+            // 2. Keep Scout Player synced with Viewer Player's play/pause, gentle drift healing & manual scrub re-buffering
+            guard let scout = self.vodScout, !self.isRebufferingVODScrub else { return }
             let targetDelay = self.activeSettings?.delaySeconds ?? 10.0
             let scoutSec = scout.currentPlaybackSeconds()
             let actualLead = scoutSec - sec
@@ -762,21 +785,76 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     scout.pause()
                 }
             } else {
-                if actualLead < -2.0 || actualLead > targetDelay + 12.0 {
-                    // User scrubbed far backward/forward -> clear stale fragments and jump Scout ahead
-                    self.clearPendingTranscriptBuffers()
-                    scout.seek(toSeconds: sec + 1.0)
-                    scout.resume()
-                    self.log("偵測到手動拉進度條至 \(Int(sec))s，超前翻譯已跟隨跳轉")
+                if actualLead < -1.5 || actualLead > targetDelay + 12.0 {
+                    // User manually scrubbed or skipped -> debounce, pause viewer briefly, and rebuild full delaySeconds lead!
+                    self.scheduleVODScrubResync(to: sec, viewer: newPlayer, scout: scout, targetDelay: targetDelay)
                 } else if actualLead > targetDelay + 2.5 {
                     scout.pause()
+                } else if actualLead < targetDelay - 1.2 {
+                    // Gently self-heal minor lead drift so translated captions NEVER fall behind viewer playback!
+                    scout.setRate(1.15)
                 } else {
-                    scout.resume()
+                    scout.setRate(1.0)
                 }
             }
         }
 
         newPlayer.play()
+    }
+
+    private func scheduleVODScrubResync(
+        to targetSec: Double,
+        viewer: AVPlayer,
+        scout: VODAudioTapScout,
+        targetDelay: Double
+    ) {
+        isRebufferingVODScrub = true
+        vodScrubTask?.cancel()
+        vodScrubTask = Task { [weak self] in
+            // Debounce rapid finger dragging / double-tapping +10s
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled, let self else { return }
+
+            let settledSec = viewer.currentTime().seconds
+            let anchorSec = (settledSec.isFinite && settledSec >= 0) ? settledSec : targetSec
+            let desiredDelay = self.activeSettings?.delaySeconds ?? targetDelay
+
+            viewer.pause()
+            self.clearPendingTranscriptBuffers()
+            self.activeTranslatedText = ""
+            self.activeOriginalText = ""
+            self.activeCueID = nil
+
+            // Start Scout right at anchorSec so zero sentences at the scrub destination are skipped!
+            scout.seek(toSeconds: anchorSec)
+            scout.setRate(1.0)
+            scout.resume()
+            self.log("偵測到手動拉進度條至 \(Int(anchorSec))s，正在重建 \(Int(desiredDelay)) 秒延遲緩衝…")
+
+            let waitStart = Date()
+            while !Task.isCancelled {
+                let scoutPos = scout.currentPlaybackSeconds()
+                let lead = max(0, scoutPos - anchorSec)
+                let wall = Date().timeIntervalSince(waitStart)
+                let currentTarget = self.activeSettings?.delaySeconds ?? desiredDelay
+
+                if lead >= currentTarget || wall >= currentTarget + 3.5 {
+                    break
+                }
+
+                self.state = .buffering(
+                    elapsed: max(lead, min(wall, currentTarget - 0.2)),
+                    target: currentTarget
+                )
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+
+            guard !Task.isCancelled else { return }
+            self.isRebufferingVODScrub = false
+            self.state = .playing
+            viewer.play()
+            self.log("新進度緩衝完成（起點 \(Int(anchorSec))s，超前 \(Int(desiredDelay))s），同步恢復播放！")
+        }
     }
 
     private func streamPCMToGemini(pcm: Data, segmentStartPTS90k: UInt64) async {
@@ -910,9 +988,11 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 translatedText: item.text
             )
             cues.append(cue)
-            livePreviewText = item.text
             lastEndPTS = cue.endPTS90k
         }
+
+        // Only show genuinely uncommitted tail text in the "超前" preview row (never duplicate the line just committed!)
+        livePreviewText = keepTail.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if keepTail.isEmpty {
             activeTurnStartPTS90k = nil

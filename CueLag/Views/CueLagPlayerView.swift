@@ -134,7 +134,7 @@ struct CueLagPlayerView: View {
 
     private var videoStage: some View {
         ZStack {
-            if let player = coordinator.player, coordinator.state == .playing {
+            if let player = coordinator.player {
                 NativeAVPlayerView(player: player) { burnInActive in
                     coordinator.setPiPOrFullscreenActive(burnInActive)
                 }
@@ -145,68 +145,88 @@ struct CueLagPlayerView: View {
 
             switch coordinator.state {
             case .connecting(let msg):
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .tint(.accentColor)
-                        .scaleEffect(1.15)
-                    Text(msg)
-                        .font(.subheadline)
-                        .foregroundColor(.primary)
-                        .multilineTextAlignment(.center)
+                ZStack {
+                    Color.black.opacity(0.68)
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(.accentColor)
+                            .scaleEffect(1.15)
+                        Text(msg)
+                            .font(.subheadline)
+                            .foregroundColor(.primary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(20)
                 }
-                .padding(20)
 
             case .buffering(let elapsed, let target):
-                VStack(spacing: 12) {
-                    ProgressView(value: min(elapsed, target), total: max(1, target))
-                        .tint(.accentColor)
-                        .frame(maxWidth: 240)
+                ZStack {
+                    Color.black.opacity(coordinator.player != nil ? 0.64 : 0.85)
+                    VStack(spacing: 10) {
+                        ProgressView(value: min(elapsed, target), total: max(1, target))
+                            .tint(.accentColor)
+                            .frame(maxWidth: 240)
 
-                    Text("建立延遲緩衝  \(String(format: "%.1f", min(elapsed, target))) / \(Int(target)) 秒")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundColor(.primary)
+                        Text("建立延遲緩衝  \(String(format: "%.1f", min(elapsed, target))) / \(Int(target)) 秒")
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundColor(.primary)
 
-                    Text("超前音訊軌已送往 Gemini 即時翻譯，緩衝完成立即同步播放")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
+                        Text("超前音訊軌已送往 Gemini 即時翻譯，緩衝完成立即同步播放")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
 
-                    if !coordinator.livePreviewText.isEmpty {
-                        HStack(spacing: 6) {
-                            Image(systemName: "waveform")
-                                .font(.caption2)
-                                .foregroundColor(.accentColor)
-                            Text(coordinator.livePreviewText)
-                                .font(.caption)
-                                .foregroundColor(.primary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
+                        if !coordinator.livePreviewText.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "waveform")
+                                    .font(.caption2)
+                                    .foregroundColor(.accentColor)
+                                Text(coordinator.livePreviewText)
+                                    .font(.caption)
+                                    .foregroundColor(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(.tertiarySystemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color(.tertiarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        if coordinator.player != nil && coordinator.currentSource?.kind == .directMedia {
+                            Button("略過等待，立即播放") {
+                                CueLagHaptics.impact(.light)
+                                coordinator.skipCurrentBuffering()
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .padding(.top, 2)
+                        }
                     }
+                    .padding(16)
                 }
-                .padding(18)
 
             case .error(let errMsg):
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.largeTitle)
-                        .foregroundColor(.orange)
-                    Text(errMsg)
-                        .font(.subheadline)
-                        .foregroundColor(.primary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 20)
-                    Button("返回瀏覽器") {
-                        CueLagHaptics.impact(.light)
-                        coordinator.stopSession(dismissPlayer: true)
+                ZStack {
+                    Color.black.opacity(0.86)
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.largeTitle)
+                            .foregroundColor(.orange)
+                        Text(errMsg)
+                            .font(.subheadline)
+                            .foregroundColor(.primary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 20)
+                        Button("返回瀏覽器") {
+                            CueLagHaptics.impact(.light)
+                            coordinator.stopSession(dismissPlayer: true)
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .padding()
                 }
-                .padding()
 
             case .idle, .playing:
                 EmptyView()

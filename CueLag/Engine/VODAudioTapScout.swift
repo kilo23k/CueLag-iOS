@@ -253,6 +253,13 @@ final class VODAudioTapScout {
         scoutPlayer?.play()
     }
 
+    func setRate(_ rate: Float) {
+        guard let p = scoutPlayer else { return }
+        if abs(p.rate - rate) > 0.02 {
+            p.rate = rate
+        }
+    }
+
     func seek(toSeconds seconds: Double) {
         let clamped = max(0, seconds)
         tapContext?.resetForSeek()

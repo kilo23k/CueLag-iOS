@@ -151,8 +151,9 @@ final class SubtitleStore {
             return exact
         }
 
-        // 2. Short 0.65s trailing grace window prevents distracting blank flickers between back-to-back lines
-        let graceTicks: Int64 = 58_500 // 0.65s
+        // 2. Comfortable 1.6s trailing grace window prevents blank flickers between consecutive lines
+        //    (switches immediately as soon as the next cue's startPTS is reached above!)
+        let graceTicks: Int64 = 144_000 // 1.6s
         return snapshot.last(where: { cue in
             let end = Int64(cue.endPTS90k) + offsetTicks
             return now > end && now <= end + graceTicks
