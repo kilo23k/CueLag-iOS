@@ -79,7 +79,81 @@ enum AudioExtractor {
         try data.write(to: tempURL, options: .atomic)
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        let asset = AVURLAsset(url: tempURL)
+        do {
+            return try await decodeWithAVAssetReader(fileURL: tempURL)
+        } catch {
+            // Fallback to AVAudioFile + AVAudioConverter (handles raw ADTS .aac reliably if AVAssetReader rejects -11828)
+            return try decodeWithAVAudioFile(fileURL: tempURL)
+        }
+    }
+
+    private static func decodeWithAVAudioFile(fileURL: URL) throws -> Data {
+        let audioFile = try AVAudioFile(forReading: fileURL)
+        let inputFormat = audioFile.processingFormat
+        guard let outputFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: 16000,
+            channels: 1,
+            interleaved: true
+        ) else {
+            throw AudioExtractorError.readerFailed("Cannot build 16kHz output format")
+        }
+        guard let converter = AVAudioConverter(from: inputFormat, to: outputFormat) else {
+            throw AudioExtractorError.readerFailed("Cannot create AVAudioConverter")
+        }
+
+        let inputFrameCap: AVAudioFrameCount = 8192
+        var result = Data()
+        var reachedEOF = false
+
+        while !reachedEOF {
+            let ratio = outputFormat.sampleRate / max(1.0, inputFormat.sampleRate)
+            let outCap = AVAudioFrameCount(Double(inputFrameCap) * ratio) + 64
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: outCap) else { break }
+
+            var convertError: NSError?
+            let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
+                if reachedEOF {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                guard let inBuf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: inputFrameCap) else {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                do {
+                    try audioFile.read(into: inBuf)
+                    if inBuf.frameLength == 0 {
+                        reachedEOF = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                    outStatus.pointee = .haveData
+                    return inBuf
+                } catch {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+            }
+
+            let status = converter.convert(to: outBuf, error: &convertError, withInputFrom: inputBlock)
+            if status == .error {
+                throw convertError ?? AudioExtractorError.readerFailed("AVAudioConverter error")
+            }
+            if outBuf.frameLength > 0, let int16Ptr = outBuf.int16ChannelData?[0] {
+                let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
+                result.append(Data(bytes: int16Ptr, count: byteCount))
+            }
+            if status == .endOfStream {
+                break
+            }
+        }
+        return result
+    }
+
+    private static func decodeWithAVAssetReader(fileURL: URL) async throws -> Data {
+        let asset = AVURLAsset(url: fileURL)
         let audioTracks = try await asset.loadTracks(withMediaType: .audio)
         guard let audioTrack = audioTracks.first else {
             throw AudioExtractorError.noAudioTrack

@@ -17,8 +17,22 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (Fast Prebuilt Binary)
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen_extract
+            if [ -f /tmp/xcodegen_extract/xcodegen/install.sh ]; then
+              (cd /tmp/xcodegen_extract/xcodegen && ./install.sh)
+            elif [ -f /tmp/xcodegen_extract/install.sh ]; then
+              (cd /tmp/xcodegen_extract && ./install.sh)
+            else
+              BIN_PATH=$(find /tmp/xcodegen_extract -name xcodegen -type f | head -n 1)
+              sudo cp "$BIN_PATH" /usr/local/bin/xcodegen
+              sudo chmod +x /usr/local/bin/xcodegen
+            fi
+          fi
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate

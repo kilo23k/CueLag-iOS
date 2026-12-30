@@ -1,14 +1,49 @@
 import Foundation
 
+enum StreamKind: String, Equatable {
+    case hls
+    case directMedia
+}
+
 struct StreamSource: Equatable, Identifiable {
     let id = UUID()
     let masterURL: URL
     let pageURL: URL?
     let title: String
+    let kind: StreamKind
+    let isLive: Bool
+    let initialSeekSeconds: Double
+    let poToken: String?
     let cookiesHeader: String?
     let userAgent: String
     let referer: String?
     let detectedAt: Date
+
+    init(
+        masterURL: URL,
+        pageURL: URL?,
+        title: String,
+        kind: StreamKind = .hls,
+        isLive: Bool = true,
+        initialSeekSeconds: Double = 0,
+        poToken: String? = nil,
+        cookiesHeader: String?,
+        userAgent: String,
+        referer: String?,
+        detectedAt: Date = Date()
+    ) {
+        self.masterURL = masterURL
+        self.pageURL = pageURL
+        self.title = title
+        self.kind = kind
+        self.isLive = isLive
+        self.initialSeekSeconds = initialSeekSeconds
+        self.poToken = poToken
+        self.cookiesHeader = cookiesHeader
+        self.userAgent = userAgent
+        self.referer = referer
+        self.detectedAt = detectedAt
+    }
 
     var httpHeaders: [String: String] {
         var headers: [String: String] = [
@@ -23,11 +58,40 @@ struct StreamSource: Equatable, Identifiable {
         return headers
     }
 
+    /// Google Video CDN (googlevideo.com) rejects mismatched youtube.com cookies/headers.
+    func headers(for targetURL: URL) -> [String: String] {
+        let host = (targetURL.host ?? "").lowercased()
+        if host.contains("googlevideo.com") {
+            return [
+                "User-Agent": userAgent,
+                "Origin": "https://m.youtube.com",
+                "Referer": "https://m.youtube.com/"
+            ]
+        }
+        return httpHeaders
+    }
+
+    /// Appends the captured BotGuard PO Token (`pot`) to googlevideo URLs when missing.
+    func applyingPoToken(to targetURL: URL) -> URL {
+        guard let pot = poToken, !pot.isEmpty else { return targetURL }
+        let abs = targetURL.absoluteString
+        let host = (targetURL.host ?? "").lowercased()
+        guard host.contains("googlevideo.com") else { return targetURL }
+        if abs.contains("pot=") || abs.contains("/pot/") {
+            return targetURL
+        }
+        let encoded = pot.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pot
+        if abs.contains("?") {
+            return URL(string: "\(abs)&pot=\(encoded)") ?? targetURL
+        } else {
+            return URL(string: "\(abs)?pot=\(encoded)") ?? targetURL
+        }
+    }
+
     static func extractYouTubeVideoID(from rawText: String) -> String? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        // Direct 11-char ID
         if trimmed.count == 11,
            trimmed.range(of: #"^[A-Za-z0-9_-]{11}$"#, options: .regularExpression) != nil {
             return trimmed
@@ -56,5 +120,37 @@ struct StreamSource: Equatable, Identifiable {
             }
         }
         return nil
+    }
+
+    static func extractStartTimeSeconds(from rawText: String) -> Double {
+        guard let url = URL(string: rawText),
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let tVal = components.queryItems?.first(where: { $0.name == "t" || $0.name == "start" })?.value else {
+            return 0
+        }
+        let cleaned = tVal.lowercased().trimmingCharacters(in: .whitespaces)
+        if let plain = Double(cleaned.replacingOccurrences(of: "s", with: "")) {
+            return max(0, plain)
+        }
+        // Handle formats like 1h2m30s
+        var total = 0.0
+        var numberBuf = ""
+        for ch in cleaned {
+            if ch.isNumber {
+                numberBuf.append(ch)
+            } else if let num = Double(numberBuf) {
+                switch ch {
+                case "h": total += num * 3600
+                case "m": total += num * 60
+                case "s": total += num
+                default: break
+                }
+                numberBuf = ""
+            }
+        }
+        if let num = Double(numberBuf) {
+            total += num
+        }
+        return max(0, total)
     }
 }

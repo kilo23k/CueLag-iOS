@@ -11,8 +11,9 @@ enum SessionState: Equatable {
     case error(String)
 }
 
-/// Master orchestrator linking the YouTube HLS stream, live-edge audio extraction,
-/// Gemini Live translation, loopback delayed HLS proxy, and native AVPlayer + PiP.
+/// Master orchestrator supporting BOTH:
+/// 1. HLS Streams (YouTube Live + HLS VODs) via LocalHLSProxyServer + AudioExtractor + WebVTT PiP
+/// 2. Direct Progressive Media (Regular YouTube MP4 VODs) via silent ahead-of-playback VODAudioTapScout
 @MainActor
 final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOutputPushDelegate {
     @Published var state: SessionState = .idle
@@ -30,8 +31,10 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     let subtitleStore = SubtitleStore()
     private lazy var proxyServer = LocalHLSProxyServer(subtitleStore: subtitleStore)
     private var geminiClient: GeminiLiveClient?
+    private var vodScout: VODAudioTapScout?
     private var pipelineTask: Task<Void, Never>?
     private var legibleOutput: AVPlayerItemLegibleOutput?
+    private var vodTimeObserver: Any?
     private var activeSettings: AppSettings?
 
     // Turn tracking for mapping streaming Gemini text back onto the 90kHz PTS timeline
@@ -48,14 +51,107 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     }()
 
     private var cachedInitSegments: [URL: Data] = [:]
+    private var lastFallbackVideoID: String?
 
     func log(_ message: String) {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         let line = "[\(formatter.string(from: Date()))] \(message)"
         diagnosticLogs.append(line)
-        if diagnosticLogs.count > 120 {
-            diagnosticLogs.removeFirst(diagnosticLogs.count - 120)
+        if diagnosticLogs.count > 150 {
+            diagnosticLogs.removeFirst(diagnosticLogs.count - 150)
+        }
+    }
+
+    func startFromURLInput(
+        rawText: String,
+        poToken: String? = nil,
+        cookiesHeader: String?,
+        userAgent: String,
+        settings: AppSettings
+    ) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let videoID = StreamSource.extractYouTubeVideoID(from: trimmed) {
+            let startSec = StreamSource.extractStartTimeSeconds(from: trimmed)
+            startFromYouTubeVideoID(
+                videoID: videoID,
+                fallbackTitle: "YouTube 影片",
+                pageURL: URL(string: trimmed),
+                initialSeekSeconds: startSec,
+                poToken: poToken,
+                cookiesHeader: cookiesHeader,
+                userAgent: userAgent,
+                settings: settings
+            )
+            return
+        }
+
+        guard let url = URL(string: trimmed) else {
+            state = .error("網址格式無效")
+            isShowingPlayer = true
+            return
+        }
+
+        let isHLS = trimmed.lowercased().contains(".m3u8") || trimmed.lowercased().contains("/api/manifest/hls_")
+        let src = StreamSource(
+            masterURL: url,
+            pageURL: nil,
+            title: isHLS ? "自訂 HLS 串流" : "自訂影片串流",
+            kind: isHLS ? .hls : .directMedia,
+            isLive: isHLS,
+            initialSeekSeconds: 0,
+            cookiesHeader: cookiesHeader,
+            userAgent: userAgent,
+            referer: nil
+        )
+        startSession(source: src, settings: settings)
+    }
+
+    func startFromYouTubeVideoID(
+        videoID: String,
+        fallbackTitle: String,
+        pageURL: URL?,
+        initialSeekSeconds: Double,
+        poToken: String? = nil,
+        cookiesHeader: String?,
+        userAgent: String,
+        settings: AppSettings
+    ) {
+        stopSession(dismissPlayer: false)
+
+        guard settings.hasValidAPIKey else {
+            state = .error("請先在「設定」分頁填入你的 Gemini API Key。")
+            isShowingPlayer = true
+            return
+        }
+
+        activeSettings = settings
+        isShowingPlayer = true
+        state = .connecting("正在向 YouTube 解析串流位址（\(videoID)）…")
+        log("使用 Innertube 解析影片：\(videoID)（起始 \(Int(initialSeekSeconds))s，PO Token：\(poToken != nil ? "有" : "無")）")
+
+        pipelineTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let resolved = try await YouTubeStreamResolver.resolve(
+                    videoID: videoID,
+                    pageURL: pageURL,
+                    initialSeekSeconds: initialSeekSeconds,
+                    poToken: poToken,
+                    cookiesHeader: cookiesHeader,
+                    fallbackUserAgent: userAgent
+                )
+                if Task.isCancelled { return }
+                self.log("YouTube 解析成功：\(resolved.title)（\(resolved.kind == .hls ? "HLS" : "MP4 VOD")）")
+                self.startSession(source: resolved, settings: settings)
+            } catch {
+                if !Task.isCancelled {
+                    self.log("YouTube 解析失敗：\(error.localizedDescription)")
+                    self.state = .error("\(error.localizedDescription)\n\n提示：請先回到瀏覽器按一下影片播放鍵讓頁面載入串流，再點底部 CueLag 按鈕即可直接接管！")
+                }
+            }
         }
     }
 
@@ -71,7 +167,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         activeSettings = settings
         currentSource = source
         isShowingPlayer = true
-        state = .connecting("正在解析直播清單與啟動本機代理…")
+        state = .connecting(source.kind == .hls ? "正在解析 HLS 清單與啟動本機代理…" : "正在啟動一般影片超前音訊擷取…")
         subtitleStore.reset()
         subtitleStore.setSubtitleOffset(settings.subtitleOffsetSeconds)
         proxyServer.setDelaySeconds(settings.delaySeconds)
@@ -87,11 +183,18 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         pendingInputText = ""
         pendingOutputText = ""
 
-        log("啟動 CueLag：\(source.title)")
-        log("來源 URL：\(source.masterURL.absoluteString.prefix(90))...")
+        log("啟動 CueLag [\(source.kind == .hls ? (source.isLive ? "HLS直播" : "HLS影片") : "MP4影片")]：\(source.title)")
+        let hasPotInURL = source.masterURL.absoluteString.contains("pot=") || source.masterURL.absoluteString.contains("/pot/")
+        log("來源 URL：\(source.masterURL.absoluteString.prefix(95))... (urlPot=\(hasPotInURL), capturedPot=\(source.poToken != nil))")
 
         pipelineTask = Task { [weak self] in
-            await self?.runSessionPipeline(source: source, settings: settings)
+            guard let self else { return }
+            switch source.kind {
+            case .hls:
+                await self.runHLSPipeline(source: source, settings: settings)
+            case .directMedia:
+                await self.runDirectMediaVODPipeline(source: source, settings: settings)
+            }
         }
     }
 
@@ -99,8 +202,16 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         pipelineTask?.cancel()
         pipelineTask = nil
 
+        vodScout?.stop()
+        vodScout = nil
+
         geminiClient?.disconnect()
         geminiClient = nil
+
+        if let obs = vodTimeObserver {
+            player?.removeTimeObserver(obs)
+            vodTimeObserver = nil
+        }
 
         player?.pause()
         if let item = player?.currentItem, let output = legibleOutput {
@@ -115,7 +226,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         if dismissPlayer {
             isShowingPlayer = false
         }
-        log("已停止直播工作階段")
+        log("已停止工作階段")
     }
 
     func updateDelay(_ newDelay: Double) {
@@ -128,24 +239,38 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     }
 
     func resyncPlayerToCurrentDelay() {
-        guard let baseURL = proxyServer.baseURL else { return }
-        let masterURL = baseURL.appendingPathComponent("master.m3u8")
-        attachAndPlay(localMasterURL: masterURL)
-        log("已重新對齊延遲視窗")
+        guard let source = currentSource else { return }
+        if source.kind == .hls {
+            guard let baseURL = proxyServer.baseURL else { return }
+            let masterURL = baseURL.appendingPathComponent("master.m3u8")
+            attachAndPlayHLS(localMasterURL: masterURL, initialSeekSeconds: 0)
+            log("已重新對齊 HLS 延遲視窗")
+        } else if let scout = vodScout, let viewer = player {
+            let delay = activeSettings?.delaySeconds ?? 10.0
+            let targetViewerSec = max(0, scout.currentPlaybackSeconds() - delay)
+            let cm = CMTime(seconds: targetViewerSec, preferredTimescale: 600)
+            viewer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            log("已將影片對齊至超前軌前 \(Int(delay)) 秒（\(Int(targetViewerSec))s）")
+        }
     }
 
-    // MARK: - Core Pipeline
+    // MARK: - Mode 1: HLS Pipeline (YouTube Live + HLS VOD)
 
-    private func runSessionPipeline(source: StreamSource, settings: AppSettings) async {
+    private func runHLSPipeline(source: StreamSource, settings: AppSettings) async {
         do {
-            // 1. Start local 127.0.0.1 HLS proxy server
             let localBaseURL = try await proxyServer.start()
             log("本機延遲代理已啟動：\(localBaseURL.absoluteString)")
 
-            // 2. Fetch upstream master or media playlist
-            let upstreamText = try await fetchText(url: source.masterURL, headers: source.httpHeaders)
-            let isMaster = HLSParser.isMasterPlaylist(upstreamText)
+            let upstreamText = try await fetchText(url: source.applyingPoToken(to: source.masterURL), source: source)
+            guard upstreamText.contains("#EXTM3U") else {
+                throw NSError(
+                    domain: "CueLag",
+                    code: -3,
+                    userInfo: [NSLocalizedDescriptionKey: "該網址回傳的不是有效 HLS (.m3u8) 清單，請貼上 YouTube 影片網址或確認直播狀態。"]
+                )
+            }
 
+            let isMaster = HLSParser.isMasterPlaylist(upstreamText)
             let audioPlaylistURL: URL
             let audioPlaylistID: Int
 
@@ -169,7 +294,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     masterPlaylist: master,
                     singleMediaURL: nil,
                     primaryAudioPlaylistID: audioPlaylistID,
-                    headers: source.httpHeaders,
+                    headers: source.headers(for: source.masterURL),
                     languageCode: settings.targetLanguageCode
                 )
             } else {
@@ -179,16 +304,14 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     masterPlaylist: nil,
                     singleMediaURL: source.masterURL,
                     primaryAudioPlaylistID: 0,
-                    headers: source.httpHeaders,
+                    headers: source.headers(for: source.masterURL),
                     languageCode: settings.targetLanguageCode
                 )
                 log("來源為單一 Media Playlist，直接套用時間平移包裝")
             }
 
-            // 3. Connect to Gemini Live WebSocket
             connectGemini(settings: settings)
 
-            // 4. Begin live-edge polling & audio translation loop
             let targetDelay = settings.delaySeconds
             state = .buffering(elapsed: 0, target: targetDelay)
 
@@ -197,9 +320,11 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             var accumulatedLiveSeconds = 0.0
             let localMasterURL = localBaseURL.appendingPathComponent("master.m3u8")
 
+            var consecutive403Count = 0
+
             while !Task.isCancelled {
                 do {
-                    let mediaText = try await fetchText(url: audioPlaylistURL, headers: source.httpHeaders)
+                    let mediaText = try await fetchText(url: source.applyingPoToken(to: audioPlaylistURL), source: source)
                     let mediaPlaylist = HLSParser.parseMedia(text: mediaText, baseURL: audioPlaylistURL)
 
                     if mediaPlaylist.segments.isEmpty {
@@ -209,14 +334,33 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
                     proxyServer.ingestSegments(playlistID: audioPlaylistID, mediaPlaylist: mediaPlaylist)
 
-                    // First poll: seed from the tail so we stay right on the live edge
                     let segmentsToProcess: [HLSMediaSegment]
                     if processedSequences.isEmpty {
-                        let initialTailCount = min(mediaPlaylist.segments.count, 2)
-                        segmentsToProcess = Array(mediaPlaylist.segments.suffix(initialTailCount))
-                        // Mark older segments as already skipped so we don't translate stale DVR history
-                        for old in mediaPlaylist.segments.dropLast(initialTailCount) {
-                            processedSequences.insert(old.sequence)
+                        if mediaPlaylist.isEnded {
+                            // HLS VOD: start at initialSeekSeconds (or beginning)
+                            var acc = 0.0
+                            var startIdx = 0
+                            if source.initialSeekSeconds > 0 {
+                                for (idx, seg) in mediaPlaylist.segments.enumerated() {
+                                    if acc + seg.duration > source.initialSeekSeconds {
+                                        startIdx = idx
+                                        break
+                                    }
+                                    acc += seg.duration
+                                }
+                            }
+                            for old in mediaPlaylist.segments.prefix(startIdx) {
+                                processedSequences.insert(old.sequence)
+                            }
+                            segmentsToProcess = Array(mediaPlaylist.segments.dropFirst(startIdx))
+                            log("偵測為 HLS 點播影片（共 \(mediaPlaylist.segments.count) 片），從第 #\(startIdx) 片開始超前翻譯")
+                        } else {
+                            // Live HLS: seed from tail so we stay right on the live edge
+                            let initialTailCount = min(mediaPlaylist.segments.count, 2)
+                            segmentsToProcess = Array(mediaPlaylist.segments.suffix(initialTailCount))
+                            for old in mediaPlaylist.segments.dropLast(initialTailCount) {
+                                processedSequences.insert(old.sequence)
+                            }
                         }
                     } else {
                         segmentsToProcess = mediaPlaylist.segments.filter { !processedSequences.contains($0.sequence) }
@@ -226,14 +370,28 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                         if Task.isCancelled { break }
                         processedSequences.insert(seg.sequence)
 
+                        // For HLS VOD, pace audio feeding so we stay ~delaySeconds + 6s ahead of AVPlayer
+                        if mediaPlaylist.isEnded && playerStarted {
+                            while !Task.isCancelled {
+                                let viewerSec = player?.currentTime().seconds ?? 0
+                                let audioSec = subtitleStore.elapsedSeconds(for: currentAudioCursorPTS90k)
+                                let desiredLead = (activeSettings?.delaySeconds ?? targetDelay) + 6.0
+                                if !viewerSec.isFinite || audioSec <= viewerSec + desiredLead {
+                                    break
+                                }
+                                try? await Task.sleep(nanoseconds: 400_000_000)
+                            }
+                        }
+
                         do {
-                            let segData = try await fetchData(url: seg.uri, headers: source.httpHeaders)
+                            let segData = try await fetchSegmentWith403Recovery(url: seg.uri, source: source)
+                            consecutive403Count = 0
                             var initData: Data?
                             if let initURI = seg.initMapURI {
                                 if let cached = cachedInitSegments[initURI] {
                                     initData = cached
                                 } else {
-                                    let fetchedInit = try await fetchData(url: initURI, headers: source.httpHeaders)
+                                    let fetchedInit = try await fetchSegmentWith403Recovery(url: initURI, source: source)
                                     cachedInitSegments[initURI] = fetchedInit
                                     initData = fetchedInit
                                 }
@@ -254,30 +412,56 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                             processedSegmentsCount += 1
                             accumulatedLiveSeconds += decoded.durationSeconds
 
-                            // Stream PCM in 100ms chunks (3,200 bytes) into Gemini Live
                             await streamPCMToGemini(
                                 pcm: decoded.pcm16kMonoData,
                                 segmentStartPTS90k: timing.startPTS90k
                             )
 
                             if !playerStarted {
-                                let effectiveBuffered = max(
-                                    accumulatedLiveSeconds,
-                                    min(proxyServer.bufferedDurationSeconds(playlistID: audioPlaylistID), accumulatedLiveSeconds)
-                                )
                                 let currentTarget = activeSettings?.delaySeconds ?? targetDelay
-                                if accumulatedLiveSeconds >= currentTarget {
+                                if accumulatedLiveSeconds >= currentTarget || (mediaPlaylist.isEnded && seg == segmentsToProcess.last) {
                                     playerStarted = true
                                     state = .playing
-                                    attachAndPlay(localMasterURL: localMasterURL)
+                                    attachAndPlayHLS(
+                                        localMasterURL: localMasterURL,
+                                        initialSeekSeconds: mediaPlaylist.isEnded ? source.initialSeekSeconds : 0
+                                    )
                                     log("延遲緩衝完成（\(String(format: "%.1f", accumulatedLiveSeconds))s），開始同步播放！")
                                 } else {
-                                    state = .buffering(elapsed: effectiveBuffered, target: currentTarget)
+                                    state = .buffering(elapsed: accumulatedLiveSeconds, target: currentTarget)
                                 }
                             }
                         } catch {
+                            let nsErr = error as NSError
                             log("切片 #\(seg.sequence) 處理略過：\(error.localizedDescription)")
+                            if nsErr.code == 403 {
+                                consecutive403Count += 1
+                                // If Google CDN keeps rejecting the MWEB manifest with 403, auto-fallback to IOS Innertube once per video!
+                                if consecutive403Count >= 3,
+                                   let pageStr = source.pageURL?.absoluteString,
+                                   let vid = StreamSource.extractYouTubeVideoID(from: pageStr),
+                                   lastFallbackVideoID != vid {
+                                    lastFallbackVideoID = vid
+                                    log("連續 3 次 HTTP 403，自動改用 YouTube iOS 客戶端重新取得串流…")
+                                    startFromYouTubeVideoID(
+                                        videoID: vid,
+                                        fallbackTitle: source.title,
+                                        pageURL: source.pageURL,
+                                        initialSeekSeconds: source.initialSeekSeconds,
+                                        poToken: source.poToken,
+                                        cookiesHeader: source.cookiesHeader,
+                                        userAgent: source.userAgent,
+                                        settings: settings
+                                    )
+                                    return
+                                }
+                            }
                         }
+                    }
+
+                    if mediaPlaylist.isEnded {
+                        log("HLS 影片音訊已全數送譯完成")
+                        break
                     }
 
                     let sleepSec = max(0.8, min(2.0, Double(mediaPlaylist.targetDuration) / 2.0))
@@ -296,6 +480,134 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         }
     }
 
+    // MARK: - Mode 2: Direct Progressive MP4 VOD Pipeline (Regular YouTube Videos!)
+
+    private func runDirectMediaVODPipeline(source: StreamSource, settings: AppSettings) async {
+        do {
+            connectGemini(settings: settings)
+
+            let startSec = max(0, source.initialSeekSeconds)
+            let targetDelay = settings.delaySeconds
+            state = .buffering(elapsed: 0, target: targetDelay)
+
+            // Seed SubtitleStore anchor at startSec so elapsed timestamps align cleanly
+            _ = subtitleStore.registerSegmentTiming(
+                sequence: 0,
+                startPTS90k: UInt64((startSec * 90000.0).rounded()),
+                duration: 1.0
+            )
+
+            let scout = VODAudioTapScout()
+            self.vodScout = scout
+
+            let resolvedURL = source.applyingPoToken(to: source.masterURL)
+            log("啟動超前音訊軌道（起點 \(Int(startSec))s，靜音硬體解碼直送 Gemini）…")
+            try await scout.start(
+                url: resolvedURL,
+                headers: source.headers(for: resolvedURL),
+                startAtSeconds: startSec
+            ) { [weak self] pcmChunk, playbackSeconds in
+                guard let self else { return }
+                let pts90k = UInt64((max(0, playbackSeconds) * 90000.0).rounded())
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.currentAudioCursorPTS90k = pts90k
+                    self.geminiClient?.sendPCM16kChunk(pcmChunk)
+                }
+            }
+
+            // Wait until Scout Player has led by `targetDelay` seconds before starting Viewer Player
+            let waitStart = Date()
+            while !Task.isCancelled {
+                let scoutPos = scout.currentPlaybackSeconds()
+                let lead = max(0, scoutPos - startSec)
+                let fallbackWall = Date().timeIntervalSince(waitStart)
+                let currentTarget = activeSettings?.delaySeconds ?? targetDelay
+
+                if lead >= currentTarget || fallbackWall >= currentTarget + 4.0 {
+                    break
+                }
+
+                state = .buffering(elapsed: max(lead, min(fallbackWall, currentTarget - 0.2)), target: currentTarget)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+
+            if Task.isCancelled { return }
+
+            state = .playing
+            attachAndPlayDirectVOD(source: source, startAtSeconds: startSec)
+            log("一般影片延遲緩衝完成（超前 \(Int(targetDelay))s），開始同步播放！")
+        } catch {
+            if !Task.isCancelled {
+                log("一般影片音訊啟動失敗：\(error.localizedDescription)")
+                state = .error("無法擷取此影片音訊：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func attachAndPlayDirectVOD(source: StreamSource, startAtSeconds: Double) {
+        if let obs = vodTimeObserver {
+            player?.removeTimeObserver(obs)
+            vodTimeObserver = nil
+        }
+
+        let resolvedURL = source.applyingPoToken(to: source.masterURL)
+        let asset = AVURLAsset(url: resolvedURL, options: ["AVURLAssetHTTPHeaderFieldsKey": source.headers(for: resolvedURL)])
+        let item = AVPlayerItem(asset: asset)
+        let newPlayer = AVPlayer(playerItem: item)
+        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        self.player = newPlayer
+
+        if startAtSeconds > 0 {
+            let cm = CMTime(seconds: startAtSeconds, preferredTimescale: 600)
+            newPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+
+        let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
+        vodTimeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
+            guard let self else { return }
+            let sec = cmTime.seconds
+            guard sec.isFinite && sec >= 0 else { return }
+
+            // 1. Update in-app synchronized bilingual subtitles
+            let pts90k = UInt64((sec * 90000.0).rounded())
+            if let cue = self.subtitleStore.activeCue(atPTS90k: pts90k) {
+                self.activeTranslatedText = cue.translatedText
+                self.activeOriginalText = cue.originalText
+            } else {
+                self.activeTranslatedText = ""
+                self.activeOriginalText = ""
+            }
+
+            // 2. Keep Scout Player synced with Viewer Player's play/pause & big scrub seeks
+            guard let scout = self.vodScout else { return }
+            let targetDelay = self.activeSettings?.delaySeconds ?? 10.0
+            let scoutSec = scout.currentPlaybackSeconds()
+            let actualLead = scoutSec - sec
+
+            if newPlayer.rate == 0 {
+                // Pause scout if viewer is paused and lead already exceeds target delay
+                if actualLead >= targetDelay {
+                    scout.pause()
+                }
+            } else {
+                if actualLead < -2.0 || actualLead > targetDelay + 12.0 {
+                    // User scrubbed far backward/forward -> jump Scout ahead of new playback position
+                    scout.seek(toSeconds: sec + 1.0)
+                    scout.resume()
+                    self.log("偵測到手動拉進度條至 \(Int(sec))s，超前翻譯已跟隨跳轉")
+                } else if actualLead > targetDelay + 2.5 {
+                    scout.pause()
+                } else {
+                    scout.resume()
+                }
+            }
+        }
+
+        newPlayer.play()
+    }
+
     private func streamPCMToGemini(pcm: Data, segmentStartPTS90k: UInt64) async {
         let chunkSize = 3200 // 100ms of 16kHz 16-bit mono PCM
         var offset = 0
@@ -310,7 +622,6 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             geminiClient?.sendPCM16kChunk(chunk)
             offset = end
 
-            // Pace slightly faster than real-time (85ms per 100ms audio) so live queue never falls behind
             try? await Task.sleep(nanoseconds: 85_000_000)
         }
     }
@@ -347,7 +658,6 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
         case .inputTranscriptDelta(let delta):
             if activeTurnStartPTS90k == nil {
-                // Input transcription typically lags spoken audio by ~0.8s
                 let latencyTicks: UInt64 = 72_000
                 activeTurnStartPTS90k = currentAudioCursorPTS90k > latencyTicks
                     ? currentAudioCursorPTS90k - latencyTicks
@@ -357,7 +667,6 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
         case .outputTranscriptDelta(let delta):
             if activeTurnStartPTS90k == nil {
-                // Translated audio transcript lags spoken audio by ~1.8s
                 let latencyTicks: UInt64 = 162_000
                 activeTurnStartPTS90k = currentAudioCursorPTS90k > latencyTicks
                     ? currentAudioCursorPTS90k - latencyTicks
@@ -366,7 +675,6 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             pendingOutputText += delta
             livePreviewText = pendingOutputText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            // If streamer talks non-stop, split gracefully at sentence endings so captions stay crisp
             if shouldCommitIntermediateChunk(pendingOutputText) {
                 commitPendingCue()
             }
@@ -386,7 +694,6 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         case .disconnected(let reason):
             geminiConnected = false
             log("Gemini 斷線：\(reason)")
-            // Auto-reconnect if session is still active
             if state != .idle, let settings = activeSettings {
                 Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -434,32 +741,37 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         livePreviewText = translated
     }
 
-    // MARK: - AVPlayer & Legible Output (In-App + PiP Sync)
+    // MARK: - AVPlayer & Legible Output (HLS In-App + Native PiP Sync)
 
-    private func attachAndPlay(localMasterURL: URL) {
+    private func attachAndPlayHLS(localMasterURL: URL, initialSeekSeconds: Double) {
         if let oldItem = player?.currentItem, let oldOutput = legibleOutput {
             oldItem.remove(oldOutput)
         }
 
         let item = AVPlayerItem(url: localMasterURL)
         let output = AVPlayerItemLegibleOutput()
-        output.suppressesPlayerRendering = false // Keep native WebVTT rendering active for system PiP!
+        output.suppressesPlayerRendering = false
         output.setDelegate(self, queue: DispatchQueue.main)
         item.add(output)
         self.legibleOutput = output
 
         if let existing = player {
             existing.replaceCurrentItem(with: item)
+            if initialSeekSeconds > 0 {
+                existing.seek(to: CMTime(seconds: initialSeekSeconds, preferredTimescale: 600))
+            }
             existing.play()
         } else {
             let newPlayer = AVPlayer(playerItem: item)
             newPlayer.automaticallyWaitsToMinimizeStalling = true
             newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
             self.player = newPlayer
+            if initialSeekSeconds > 0 {
+                newPlayer.seek(to: CMTime(seconds: initialSeekSeconds, preferredTimescale: 600))
+            }
             newPlayer.play()
         }
 
-        // Automatically select our injected CueLag subtitle track once media options load
         Task {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             if let group = (try? await item.asset.loadMediaSelectionGroup(for: .legible)) ?? nil,
@@ -487,14 +799,32 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         }
     }
 
-    // MARK: - HTTP Fetch Helpers
+    // MARK: - HTTP Fetch Helpers (with googlevideo 403 Recovery)
 
-    private func fetchText(url: URL, headers: [String: String]) async throws -> String {
-        let data = try await fetchData(url: url, headers: headers)
+    private func fetchText(url: URL, source: StreamSource) async throws -> String {
+        let data = try await fetchSegmentWith403Recovery(url: url, source: source)
         guard let text = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "CueLag", code: -2, userInfo: [NSLocalizedDescriptionKey: "無法解碼 UTF-8 內容"])
         }
         return text
+    }
+
+    private func fetchSegmentWith403Recovery(url: URL, source: StreamSource) async throws -> Data {
+        let primaryURL = source.applyingPoToken(to: url)
+        let cleanHeaders = source.headers(for: primaryURL)
+
+        do {
+            return try await fetchData(url: primaryURL, headers: cleanHeaders)
+        } catch let err as NSError where err.code == 403 {
+            // Attempt 2: Pure AppleCoreMedia style (zero cookies, zero Origin/Referer)
+            let bareHeaders = ["User-Agent": "AppleCoreMedia/1.0.0.22B91 (iPhone; U; CPU OS 18_1_1 like Mac OS X; zh_tw)"]
+            do {
+                return try await fetchData(url: primaryURL, headers: bareHeaders)
+            } catch let err2 as NSError where err2.code == 403 {
+                // Attempt 3: Original URL with full cookies/headers (for non-YouTube sites like Weverse)
+                return try await fetchData(url: url, headers: source.httpHeaders)
+            }
+        }
     }
 
     private func fetchData(url: URL, headers: [String: String]) async throws -> Data {

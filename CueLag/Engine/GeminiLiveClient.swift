@@ -294,6 +294,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    private func idleSecondsSinceLastAudio() -> TimeInterval {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return Date().timeIntervalSince(lastAudioSendDate)
+    }
+
     /// Prevents the 120-second BidiGenerateContent inactivity timeout during long silences.
     private func startKeepaliveLoop() {
         keepaliveTask?.cancel()
@@ -302,10 +308,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 30_000_000_000)
                 guard let self, self.isReady else { continue }
-                self.stateLock.lock()
-                let idle = Date().timeIntervalSince(self.lastAudioSendDate)
-                self.stateLock.unlock()
-                if idle >= 45.0 {
+                if self.idleSecondsSinceLastAudio() >= 45.0 {
                     self.sendPCM16kChunk(zeroChunk)
                 }
             }

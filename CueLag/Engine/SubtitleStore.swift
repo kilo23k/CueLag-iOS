@@ -123,6 +123,20 @@ final class SubtitleStore {
         return cues.last { $0.translatedText == target }
     }
 
+    func activeCue(atPTS90k pts90k: UInt64) -> SubtitleCue? {
+        lock.lock()
+        let offsetTicks = Int64((subtitleOffsetSeconds * 90000.0).rounded())
+        let snapshot = cues
+        lock.unlock()
+
+        let now = Int64(pts90k)
+        return snapshot.last { cue in
+            let start = Int64(cue.startPTS90k) + offsetTicks
+            let end = Int64(cue.endPTS90k) + offsetTicks
+            return now >= start && now <= end
+        }
+    }
+
     /// Generates an RFC 8216 compliant WebVTT segment aligned to the media segment's 90kHz PTS.
     func renderWebVTT(forSequence sequence: Int, fallbackDuration: Double) -> String {
         lock.lock()

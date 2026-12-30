@@ -1,0 +1,12 @@
+# Xcode & build outputs
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+Payload/
+*.ipa
+*.dSYM.zip
+*.dSYM
+.DS_Store
+xcuserdata/
+*.xcuserstate

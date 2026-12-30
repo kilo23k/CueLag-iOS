@@ -15,6 +15,7 @@ final class LocalHLSProxyServer {
     private var segmentHistory: [Int: [HLSMediaSegment]] = [:]
     private var targetDurations: [Int: Int] = [:]
     private var playlistVersions: [Int: Int] = [:]
+    private var endedPlaylists: Set<Int> = []
     private var primaryTimelinePlaylistID: Int = 0
     private var delaySeconds: Double = 10.0
 
@@ -106,6 +107,7 @@ final class LocalHLSProxyServer {
         segmentHistory.removeAll()
         targetDurations.removeAll()
         playlistVersions.removeAll()
+        endedPlaylists.removeAll()
         stateLock.unlock()
     }
 
@@ -125,6 +127,7 @@ final class LocalHLSProxyServer {
         segmentHistory.removeAll()
         targetDurations.removeAll()
         playlistVersions.removeAll()
+        endedPlaylists.removeAll()
         primaryTimelinePlaylistID = primaryAudioPlaylistID
 
         var nextID = 0
@@ -175,6 +178,9 @@ final class LocalHLSProxyServer {
 
         targetDurations[playlistID] = mediaPlaylist.targetDuration
         playlistVersions[playlistID] = mediaPlaylist.version
+        if mediaPlaylist.isEnded {
+            endedPlaylists.insert(playlistID)
+        }
 
         var existing = segmentHistory[playlistID] ?? []
         var bySeq: [Int: HLSMediaSegment] = Dictionary(uniqueKeysWithValues: existing.map { ($0.sequence, $0) })
@@ -183,11 +189,13 @@ final class LocalHLSProxyServer {
         }
         existing = bySeq.values.sorted { $0.sequence < $1.sequence }
 
-        // Retain ~150 seconds of rolling segment references for smooth timeshift
-        while existing.count > 80 {
-            let totalDur = existing.reduce(0.0) { $0 + $1.duration }
-            if totalDur <= 150.0 { break }
-            existing.removeFirst()
+        // For live streams, retain ~150 seconds of rolling segment references; for VOD, keep all segments
+        if !mediaPlaylist.isEnded {
+            while existing.count > 80 {
+                let totalDur = existing.reduce(0.0) { $0 + $1.duration }
+                if totalDur <= 150.0 { break }
+                existing.removeFirst()
+            }
         }
         segmentHistory[playlistID] = existing
     }
@@ -236,6 +244,18 @@ final class LocalHLSProxyServer {
         }
     }
 
+    private func snapshotMasterPlaylist() -> String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return masterPlaylistContent
+    }
+
+    private func snapshotUpstream(playlistID: Int) -> (URL?, [String: String]) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (upstreamPlaylists[playlistID], upstreamHeaders)
+    }
+
     private func routeHTTPRequest(_ requestText: String, on connection: NWConnection) async {
         let firstLine = requestText.components(separatedBy: "\r\n").first ?? ""
         let parts = firstLine.split(separator: " ")
@@ -254,9 +274,7 @@ final class LocalHLSProxyServer {
         }
 
         if pathOnly == "/master.m3u8" {
-            stateLock.lock()
-            let content = masterPlaylistContent
-            stateLock.unlock()
+            let content = snapshotMasterPlaylist()
             sendResponse(
                 connection: connection,
                 status: "200 OK",
@@ -320,11 +338,7 @@ final class LocalHLSProxyServer {
     }
 
     private func refreshUpstreamPlaylistIfNeeded(playlistID: Int) async {
-        stateLock.lock()
-        let upstreamURL = upstreamPlaylists[playlistID]
-        let headers = upstreamHeaders
-        stateLock.unlock()
-
+        let (upstreamURL, headers) = snapshotUpstream(playlistID: playlistID)
         guard let upstreamURL else { return }
 
         var req = URLRequest(url: upstreamURL)
@@ -367,9 +381,10 @@ final class LocalHLSProxyServer {
         let targetDur = targetDurations[playlistID] ?? 4
         let version = max(6, playlistVersions[playlistID] ?? 6)
         let delay = delaySeconds
+        let isVOD = endedPlaylists.contains(playlistID)
         stateLock.unlock()
 
-        let window = selectDelayedWindow(from: history, delay: delay)
+        let window = isVOD ? history : selectDelayedWindow(from: history, delay: delay)
         guard let first = window.first else { return nil }
 
         var lines: [String] = []
@@ -377,6 +392,9 @@ final class LocalHLSProxyServer {
         lines.append("#EXT-X-VERSION:\(version)")
         lines.append("#EXT-X-TARGETDURATION:\(max(1, targetDur))")
         lines.append("#EXT-X-MEDIA-SEQUENCE:\(first.sequence)")
+        if isVOD {
+            lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
+        }
 
         var lastMapURI: URL?
         var lastKeyLine: String?
@@ -400,6 +418,10 @@ final class LocalHLSProxyServer {
             lines.append(seg.uri.absoluteString)
         }
 
+        if isVOD {
+            lines.append("#EXT-X-ENDLIST")
+        }
+
         return lines.joined(separator: "\n") + "\n"
     }
 
@@ -409,9 +431,10 @@ final class LocalHLSProxyServer {
         let history = segmentHistory[primaryID] ?? segmentHistory.values.first ?? []
         let targetDur = targetDurations[primaryID] ?? 4
         let delay = delaySeconds
+        let isVOD = endedPlaylists.contains(primaryID)
         stateLock.unlock()
 
-        let window = selectDelayedWindow(from: history, delay: delay)
+        let window = isVOD ? history : selectDelayedWindow(from: history, delay: delay)
         guard let first = window.first else {
             return """
             #EXTM3U
@@ -429,6 +452,9 @@ final class LocalHLSProxyServer {
         lines.append("#EXT-X-VERSION:6")
         lines.append("#EXT-X-TARGETDURATION:\(max(1, targetDur))")
         lines.append("#EXT-X-MEDIA-SEQUENCE:\(first.sequence)")
+        if isVOD {
+            lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
+        }
 
         for seg in window {
             if seg.hasDiscontinuity {
@@ -436,6 +462,10 @@ final class LocalHLSProxyServer {
             }
             lines.append(String(format: "#EXTINF:%.3f,", seg.duration))
             lines.append("/subtitles/seg_\(seg.sequence).vtt")
+        }
+
+        if isVOD {
+            lines.append("#EXT-X-ENDLIST")
         }
 
         return lines.joined(separator: "\n") + "\n"
