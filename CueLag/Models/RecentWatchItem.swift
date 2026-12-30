@@ -9,6 +9,22 @@ struct RecentWatchItem: Identifiable, Codable, Equatable {
     var isLive: Bool
     var lastPositionSeconds: Double
     var lastWatchedAt: Date
+    // Optional cached signed stream metadata (valid ~6h on YouTube) for instant 0.1s resume
+    var cachedMasterURL: String?
+    var cachedKindRaw: String?
+    var cachedPoToken: String?
+    var cachedUserAgent: String?
+    var cachedReferer: String?
+    var cachedExpiresAt: Date?
+
+    var hasFreshCachedStream: Bool {
+        guard !isLive, let master = cachedMasterURL, !master.isEmpty else { return false }
+        if let exp = cachedExpiresAt {
+            return exp.timeIntervalSinceNow > 300
+        }
+        // Non-YouTube direct URL without expire param: only treat as fresh within 30 minutes
+        return Date().timeIntervalSince(lastWatchedAt) < 1800
+    }
 
     var formattedPosition: String {
         if isLive {
@@ -59,6 +75,7 @@ final class RecentWatchStore: ObservableObject {
     func recordStart(source: StreamSource) {
         let info = canonicalInfo(for: source)
         let now = Date()
+        let expiresAt = StreamSource.extractExpireDate(from: source.masterURL)
         if let idx = items.firstIndex(where: { $0.id == info.id }) {
             var existing = items.remove(at: idx)
             if !isGenericTitle(source.title) {
@@ -71,6 +88,12 @@ final class RecentWatchStore: ObservableObject {
                 existing.lastPositionSeconds = source.initialSeekSeconds
             }
             existing.lastWatchedAt = now
+            existing.cachedMasterURL = source.masterURL.absoluteString
+            existing.cachedKindRaw = source.kind.rawValue
+            existing.cachedPoToken = source.poToken
+            existing.cachedUserAgent = source.userAgent
+            existing.cachedReferer = source.referer
+            existing.cachedExpiresAt = expiresAt
             items.insert(existing, at: 0)
         } else {
             let item = RecentWatchItem(
@@ -80,7 +103,13 @@ final class RecentWatchStore: ObservableObject {
                 platform: info.platform,
                 isLive: source.isLive,
                 lastPositionSeconds: source.isLive ? 0 : max(0, source.initialSeekSeconds),
-                lastWatchedAt: now
+                lastWatchedAt: now,
+                cachedMasterURL: source.masterURL.absoluteString,
+                cachedKindRaw: source.kind.rawValue,
+                cachedPoToken: source.poToken,
+                cachedUserAgent: source.userAgent,
+                cachedReferer: source.referer,
+                cachedExpiresAt: expiresAt
             )
             items.insert(item, at: 0)
         }

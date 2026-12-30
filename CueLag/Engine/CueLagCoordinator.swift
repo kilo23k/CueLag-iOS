@@ -4,6 +4,14 @@ import CoreMedia
 import Foundation
 import UIKit
 
+struct PendingAutoLaunch: Equatable {
+    let expectedVideoID: String?
+    let expectedHost: String?
+    let title: String
+    let seekSeconds: Double
+    let requestedAt: Date
+}
+
 enum SessionState: Equatable {
     case idle
     case connecting(String)
@@ -79,6 +87,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             }
         }
     }
+    /// One-shot auto-launch request when routing through WKWebView to acquire fresh BotGuard / cookie-authenticated stream URLs.
+    @Published var pendingAutoLaunch: PendingAutoLaunch?
 
     private func setActiveCue(translated: String, original: String, id: UUID?) {
         if activeTranslatedText != translated { activeTranslatedText = translated }
@@ -176,30 +186,154 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         recentStore.updateTitle(for: src, title: title)
     }
 
-    /// Resumes a recently watched YouTube or Weverse item directly from the Home screen.
-    func openRecentItem(_ item: RecentWatchItem, settings: AppSettings) {
-        if let vid = StreamSource.extractYouTubeVideoID(from: item.urlString), settings.hasValidAPIKey {
-            startFromYouTubeVideoID(
-                videoID: vid,
-                fallbackTitle: item.title,
-                pageURL: URL(string: item.urlString),
-                initialSeekSeconds: item.isLive ? 0 : item.lastPositionSeconds,
-                poToken: nil,
+    /// Routes a YouTube or Weverse URL through the built-in WKWebView so Safari BotGuard / login cookies
+    /// mint a fresh stream URL and immediately auto-launch CueLag at `seekSeconds` with zero error-screen flash.
+    func routeToBrowserWithAutoLaunch(
+        urlString: String,
+        title: String,
+        seekSeconds: Double,
+        isLive: Bool = false,
+        settings: AppSettings
+    ) {
+        if state != .idle {
+            stopSession(dismissPlayer: false)
+        }
+        let vid = StreamSource.extractYouTubeVideoID(from: urlString)
+        var targetURL = urlString
+        if let vid {
+            let seekSuffix = (!isLive && seekSeconds > 3) ? "&t=\(Int(seekSeconds))s" : ""
+            targetURL = "https://m.youtube.com/watch?v=\(vid)\(seekSuffix)"
+        }
+        let host = URL(string: targetURL)?.host?.lowercased()
+        if settings.hasValidAPIKey {
+            pendingAutoLaunch = PendingAutoLaunch(
+                expectedVideoID: vid,
+                expectedHost: vid == nil ? host : nil,
+                title: title,
+                seekSeconds: isLive ? 0 : max(0, seekSeconds),
+                requestedAt: Date()
+            )
+        } else {
+            pendingAutoLaunch = nil
+        }
+        isShowingPlayer = false
+        pendingBrowserURL = targetURL
+        log("透過內建瀏覽器取得最新串流並自動接管：\(title)")
+    }
+
+    /// Unified quick-launch entry for HomeView PasteButton / TextField and `cuelag://open?url=` deep links.
+    func openQuickURL(_ rawText: String, settings: AppSettings) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let lower = trimmed.lowercased()
+        let isDirectMedia = lower.contains(".m3u8") || lower.contains("/api/manifest/hls_") || lower.contains(".mp4")
+        if isDirectMedia && settings.hasValidAPIKey {
+            startFromURLInput(
+                rawText: trimmed,
                 cookiesHeader: nil,
                 userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
                 settings: settings
             )
-        } else if item.platform == "HLS" && settings.hasValidAPIKey {
+            return
+        }
+
+        if let vid = StreamSource.extractYouTubeVideoID(from: trimmed) {
+            let explicitSeek = StreamSource.extractStartTimeSeconds(from: trimmed)
+            // Fast path: reuse fresh (< 6h) cached signed stream if we already watched this video recently
+            if settings.hasValidAPIKey,
+               let cached = recentStore.items.first(where: { $0.id == "yt:\(vid)" }),
+               cached.hasFreshCachedStream,
+               let masterStr = cached.cachedMasterURL,
+               let masterURL = URL(string: masterStr) {
+                let resumeAt = explicitSeek > 0 ? explicitSeek : max(0, cached.lastPositionSeconds)
+                let kind = StreamKind(rawValue: cached.cachedKindRaw ?? "") ?? .directMedia
+                let src = StreamSource(
+                    masterURL: masterURL,
+                    pageURL: URL(string: cached.urlString),
+                    title: cached.title,
+                    kind: kind,
+                    isLive: false,
+                    initialSeekSeconds: resumeAt,
+                    poToken: cached.cachedPoToken,
+                    cookiesHeader: nil,
+                    userAgent: cached.cachedUserAgent ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+                    referer: cached.cachedReferer ?? "https://m.youtube.com/"
+                )
+                log("命中有效快取串流秒開：\(cached.title)（從 \(Int(resumeAt))s 開始）")
+                startSession(source: src, settings: settings)
+                return
+            }
+            routeToBrowserWithAutoLaunch(
+                urlString: trimmed,
+                title: "YouTube 影片",
+                seekSeconds: explicitSeek,
+                isLive: false,
+                settings: settings
+            )
+            return
+        }
+
+        if lower.contains("weverse.io") {
+            routeToBrowserWithAutoLaunch(
+                urlString: trimmed,
+                title: "Weverse Live",
+                seekSeconds: 0,
+                isLive: true,
+                settings: settings
+            )
+            return
+        }
+
+        isShowingPlayer = false
+        pendingAutoLaunch = nil
+        pendingBrowserURL = trimmed
+    }
+
+    /// Resumes a recently watched YouTube or Weverse item directly from the Home screen.
+    func openRecentItem(_ item: RecentWatchItem, settings: AppSettings) {
+        // 1. Fast path: if we still have a fresh (< 6h) cached signed stream URL, resume IMMEDIATELY at saved timestamp!
+        if item.hasFreshCachedStream,
+           let masterStr = item.cachedMasterURL,
+           let masterURL = URL(string: masterStr),
+           settings.hasValidAPIKey {
+            let kind = StreamKind(rawValue: item.cachedKindRaw ?? "") ?? .directMedia
+            let src = StreamSource(
+                masterURL: masterURL,
+                pageURL: URL(string: item.urlString),
+                title: item.title,
+                kind: kind,
+                isLive: false,
+                initialSeekSeconds: max(0, item.lastPositionSeconds),
+                poToken: item.cachedPoToken,
+                cookiesHeader: nil,
+                userAgent: item.cachedUserAgent ?? "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+                referer: item.cachedReferer ?? "https://m.youtube.com/"
+            )
+            log("使用有效快取串流秒開續播：\(item.title)（從 \(Int(item.lastPositionSeconds))s 繼續）")
+            startSession(source: src, settings: settings)
+            return
+        }
+
+        // 2. Direct HLS / MP4 custom stream
+        if item.platform == "HLS" && settings.hasValidAPIKey {
             startFromURLInput(
                 rawText: item.urlString,
                 cookiesHeader: nil,
                 userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
                 settings: settings
             )
-        } else {
-            isShowingPlayer = false
-            pendingBrowserURL = item.urlString
+            return
         }
+
+        // 3. Expired YouTube URL / legacy history item / YouTube Live / Weverse Live -> route cleanly through WKWebView
+        routeToBrowserWithAutoLaunch(
+            urlString: item.urlString,
+            title: item.title,
+            seekSeconds: item.isLive ? 0 : max(0, item.lastPositionSeconds),
+            isLive: item.isLive,
+            settings: settings
+        )
     }
 
     /// Handles `cuelag://open?url=<encoded>` deep links from iOS Shortcuts / Share Sheet.
@@ -219,23 +353,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         target = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
         log("收到外部快捷連結：\(target.prefix(80))")
-
-        let lower = target.lowercased()
-        let isDirectMedia = lower.contains(".m3u8") || lower.contains("/api/manifest/hls_") || lower.contains(".mp4")
-        let isYouTube = StreamSource.extractYouTubeVideoID(from: target) != nil
-
-        if (isYouTube || isDirectMedia) && settings.hasValidAPIKey {
-            startFromURLInput(
-                rawText: target,
-                cookiesHeader: nil,
-                userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
-                settings: settings
-            )
-        } else {
-            // Weverse Live (needs logged-in WKWebView cookies) or API key missing -> open in browser tab
-            isShowingPlayer = false
-            pendingBrowserURL = target
-        }
+        openQuickURL(target, settings: settings)
     }
 
     private func setScreenAwake(_ awake: Bool) {
@@ -327,8 +445,14 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 self.startSession(source: resolved, settings: settings)
             } catch {
                 if !Task.isCancelled {
-                    self.log("YouTube 解析失敗：\(error.localizedDescription)")
-                    self.state = .error("\(error.localizedDescription)\n\n提示：請先回到瀏覽器按一下影片播放鍵讓頁面載入串流，再點底部 CueLag 按鈕即可直接接管！")
+                    self.log("YouTube Innertube 需瀏覽器驗證（\(error.localizedDescription)），自動轉由內建瀏覽器取得最新串流…")
+                    self.routeToBrowserWithAutoLaunch(
+                        urlString: "https://m.youtube.com/watch?v=\(videoID)",
+                        title: fallbackTitle,
+                        seekSeconds: max(0, initialSeekSeconds),
+                        isLive: false,
+                        settings: settings
+                    )
                 }
             }
         }

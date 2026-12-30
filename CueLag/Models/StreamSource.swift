@@ -153,4 +153,19 @@ struct StreamSource: Equatable, Identifiable {
         }
         return max(0, total)
     }
+
+    /// Parses YouTube CDN `expire` Unix timestamp from either `?expire=179...` or `/expire/179...`.
+    static func extractExpireDate(from url: URL) -> Date? {
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let expStr = comps.queryItems?.first(where: { $0.name == "expire" })?.value,
+           let ts = TimeInterval(expStr), ts > 1_000_000_000 {
+            return Date(timeIntervalSince1970: ts)
+        }
+        let parts = url.pathComponents
+        if let idx = parts.firstIndex(of: "expire"), idx + 1 < parts.count,
+           let ts = TimeInterval(parts[idx + 1]), ts > 1_000_000_000 {
+            return Date(timeIntervalSince1970: ts)
+        }
+        return nil
+    }
 }

@@ -28,7 +28,10 @@ struct YouTubeBrowserView: View {
                 VStack(spacing: 0) {
                     compactTopBar
 
-                    if showClipboardURLBanner {
+                    if let autoReq = coordinator.pendingAutoLaunch {
+                        autoLaunchStatusBanner(autoReq)
+                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    } else if showClipboardURLBanner {
                         clipboardBanner
                             .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     }
@@ -71,6 +74,10 @@ struct YouTubeBrowserView: View {
                 reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.2),
                 value: showClipboardURLBanner
             )
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.2),
+                value: coordinator.pendingAutoLaunch != nil
+            )
             .navigationBarHidden(true)
             .onDisappear {
                 webController.isTabBarHidden = false
@@ -88,12 +95,53 @@ struct YouTubeBrowserView: View {
                 consumePendingBrowserURLIfNeeded()
             }
             .onChange(of: webController.detectedSource) { newSource in
-                if let source = newSource,
-                   webController.isOnSupportedWatchPage,
-                   settings.autoTakeoverLive,
-                   settings.hasValidAPIKey,
-                   coordinator.state == .idle,
-                   !coordinator.isShowingPlayer {
+                guard let source = newSource,
+                      webController.isOnSupportedWatchPage,
+                      settings.hasValidAPIKey,
+                      coordinator.state == .idle,
+                      !coordinator.isShowingPlayer else { return }
+
+                if let req = coordinator.pendingAutoLaunch {
+                    if Date().timeIntervalSince(req.requestedAt) > 60 {
+                        coordinator.pendingAutoLaunch = nil
+                    } else {
+                        let sourceVid = webController.detectedWatchVideoID
+                            ?? StreamSource.extractYouTubeVideoID(from: source.pageURL?.absoluteString ?? "")
+                        let sourceHost = (source.pageURL?.host ?? "").lowercased()
+                        let matches: Bool = {
+                            if let expVid = req.expectedVideoID {
+                                return sourceVid == expVid
+                            }
+                            if let expHost = req.expectedHost, !expHost.isEmpty {
+                                return sourceHost.contains(expHost) || expHost.contains(sourceHost)
+                            }
+                            return true
+                        }()
+                        guard matches else { return }
+                        coordinator.pendingAutoLaunch = nil
+                        let launchSource: StreamSource
+                        if !source.isLive && req.seekSeconds > 2.0 {
+                            launchSource = StreamSource(
+                                masterURL: source.masterURL,
+                                pageURL: source.pageURL,
+                                title: source.title,
+                                kind: source.kind,
+                                isLive: false,
+                                initialSeekSeconds: req.seekSeconds,
+                                poToken: source.poToken,
+                                cookiesHeader: source.cookiesHeader,
+                                userAgent: source.userAgent,
+                                referer: source.referer
+                            )
+                        } else {
+                            launchSource = source
+                        }
+                        launchDirectSource(launchSource)
+                        return
+                    }
+                }
+
+                if settings.autoTakeoverLive {
                     launchDirectSource(source)
                 }
             }
@@ -106,6 +154,38 @@ struct YouTubeBrowserView: View {
                 manualURLSheet
             }
         }
+    }
+
+    // MARK: - Auto-Launch Stream Acquisition Banner
+
+    private func autoLaunchStatusBanner(_ req: PendingAutoLaunch) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(.accentColor)
+
+            Text("正在載入串流並自動續播（若未開始可點一下影片）")
+                .font(.caption.weight(.medium))
+                .foregroundColor(.primary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button {
+                coordinator.pendingAutoLaunch = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("取消自動續播")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.12))
     }
 
     // MARK: - Zero-Popup Clipboard URL Banner (Uses iOS detectPatterns + Native PasteButton)
@@ -196,7 +276,7 @@ struct YouTubeBrowserView: View {
         guard let target = coordinator.pendingBrowserURL, !target.isEmpty else { return }
         coordinator.pendingBrowserURL = nil
         addressInput = target
-        navigateToInput(target)
+        navigateToInput(target, clearPendingAutoLaunch: false)
     }
 
     // MARK: - Minimalist Single Top Bar (44pt Accessible Targets)
@@ -478,9 +558,12 @@ struct YouTubeBrowserView: View {
         .presentationDragIndicator(.visible)
     }
 
-    private func navigateToInput(_ raw: String) {
+    private func navigateToInput(_ raw: String, clearPendingAutoLaunch: Bool = true) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if clearPendingAutoLaunch {
+            coordinator.pendingAutoLaunch = nil
+        }
 
         if trimmed.lowercased().contains(".m3u8"), let url = URL(string: trimmed) {
             let src = StreamSource(
@@ -848,7 +931,9 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             let isWeverse = Self.isWeverseHost(pageURLString)
             guard isYTWatch || isWeverse else { return }
 
-            if isWeverse && !isOnWeverseLivePage {
+            if let ytVid = StreamSource.extractYouTubeVideoID(from: pageURLString), detectedWatchVideoID != ytVid {
+                updateWatchPageDetection(pageURLString: pageURLString, pageTitle: dict["title"] as? String ?? "")
+            } else if isWeverse && !isOnWeverseLivePage {
                 isOnWeverseLivePage = true
                 lastWatchKey = "wv:\(URL(string: pageURLString)?.path ?? pageURLString)"
             }

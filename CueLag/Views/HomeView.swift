@@ -443,20 +443,6 @@ struct HomeView: View {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         quickURLInput = ""
-
-        let lower = trimmed.lowercased()
-        let isYouTube = StreamSource.extractYouTubeVideoID(from: trimmed) != nil
-        let isDirectMedia = lower.contains(".m3u8") || lower.contains("/api/manifest/hls_") || lower.contains(".mp4")
-
-        if (isYouTube || isDirectMedia) && settings.hasValidAPIKey {
-            coordinator.startFromURLInput(
-                rawText: trimmed,
-                cookiesHeader: nil,
-                userAgent: YouTubeWebController.mobileSafariUserAgent,
-                settings: settings
-            )
-        } else {
-            onOpenBrowserURL(trimmed)
-        }
+        coordinator.openQuickURL(trimmed, settings: settings)
     }
 }
