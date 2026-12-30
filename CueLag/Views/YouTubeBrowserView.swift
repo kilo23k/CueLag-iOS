@@ -575,6 +575,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     func load(urlString: String) {
         guard let url = URL(string: urlString) else { return }
         resetWatchState()
+        currentURLString = urlString
         webView?.load(URLRequest(url: url))
     }
 

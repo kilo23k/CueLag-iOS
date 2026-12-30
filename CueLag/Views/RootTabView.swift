@@ -19,7 +19,7 @@ struct RootTabView: View {
             .tint(Color.accentColor)
             .onChange(of: shell.pendingBrowserURL) { newURL in
                 if let newURL, !newURL.isEmpty {
-                    selectedTab = 0
+                    selectedTab = 1
                 }
             }
             .fullScreenCover(isPresented: playerCoverBinding) {
@@ -29,19 +29,32 @@ struct RootTabView: View {
             }
     }
 
+    private func openInBrowserTab(_ urlString: String) {
+        coordinator.pendingBrowserURL = urlString
+        selectedTab = 1
+    }
+
     @ViewBuilder
     private var rootTabContainer: some View {
         if #available(iOS 26.1, *) {
-            // Native iOS 26 Liquid Glass floating Tab Bar + official Apple Music-style Bottom Accessory mini-player.
+            // Native iOS 26 Liquid Glass floating 4-tab bar + official Apple Music-style Bottom Accessory mini-player.
             // Observes ONLY low-frequency `shell` so streaming captions never interrupt accessory touch gestures!
             TabView(selection: $selectedTab) {
-                Tab("瀏覽", systemImage: "play.tv.fill", value: 0) {
-                    YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
+                Tab("首頁", systemImage: "house.fill", value: 0) {
+                    HomeView(
+                        coordinator: coordinator,
+                        recentStore: coordinator.recentStore,
+                        onOpenBrowserURL: { openInBrowserTab($0) },
+                        onOpenSettings: { selectedTab = 3 }
+                    )
                 }
-                Tab("紀錄", systemImage: "captions.bubble.fill", value: 1) {
-                    TranscriptArchiveView(onOpenBrowser: { selectedTab = 0 })
+                Tab("瀏覽", systemImage: "play.tv.fill", value: 1) {
+                    YouTubeBrowserView(onOpenSettings: { selectedTab = 3 })
                 }
-                Tab("設定", systemImage: "gearshape.fill", value: 2) {
+                Tab("紀錄", systemImage: "captions.bubble.fill", value: 2) {
+                    TranscriptArchiveView(onOpenBrowser: { selectedTab = 1 })
+                }
+                Tab("設定", systemImage: "gearshape.fill", value: 3) {
                     SettingsView()
                 }
             }
@@ -61,17 +74,26 @@ struct RootTabView: View {
                 )
             }
         } else if #available(iOS 26.0, *) {
-            // Native iOS 26.0 Liquid Glass floating Tab Bar + Liquid Glass mini-player inset
+            // Native iOS 26.0 Liquid Glass floating 4-tab bar + Liquid Glass mini-player inset
             TabView(selection: $selectedTab) {
-                Tab("瀏覽", systemImage: "play.tv.fill", value: 0) {
-                    YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
+                Tab("首頁", systemImage: "house.fill", value: 0) {
+                    HomeView(
+                        coordinator: coordinator,
+                        recentStore: coordinator.recentStore,
+                        onOpenBrowserURL: { openInBrowserTab($0) },
+                        onOpenSettings: { selectedTab = 3 }
+                    )
+                    .cueLagMiniPlayerInset()
+                }
+                Tab("瀏覽", systemImage: "play.tv.fill", value: 1) {
+                    YouTubeBrowserView(onOpenSettings: { selectedTab = 3 })
                         .cueLagMiniPlayerInset()
                 }
-                Tab("紀錄", systemImage: "captions.bubble.fill", value: 1) {
-                    TranscriptArchiveView(onOpenBrowser: { selectedTab = 0 })
+                Tab("紀錄", systemImage: "captions.bubble.fill", value: 2) {
+                    TranscriptArchiveView(onOpenBrowser: { selectedTab = 1 })
                         .cueLagMiniPlayerInset()
                 }
-                Tab("設定", systemImage: "gearshape.fill", value: 2) {
+                Tab("設定", systemImage: "gearshape.fill", value: 3) {
                     SettingsView()
                         .cueLagMiniPlayerInset()
                 }
@@ -80,26 +102,38 @@ struct RootTabView: View {
         } else {
             // iOS 16–18 fallback with standard translucent material
             TabView(selection: $selectedTab) {
-                YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
+                HomeView(
+                    coordinator: coordinator,
+                    recentStore: coordinator.recentStore,
+                    onOpenBrowserURL: { openInBrowserTab($0) },
+                    onOpenSettings: { selectedTab = 3 }
+                )
+                .cueLagMiniPlayerInset()
+                .tabItem {
+                    Label("首頁", systemImage: "house.fill")
+                }
+                .tag(0)
+
+                YouTubeBrowserView(onOpenSettings: { selectedTab = 3 })
                     .cueLagMiniPlayerInset()
                     .tabItem {
                         Label("瀏覽", systemImage: "play.tv.fill")
                     }
-                    .tag(0)
+                    .tag(1)
 
-                TranscriptArchiveView(onOpenBrowser: { selectedTab = 0 })
+                TranscriptArchiveView(onOpenBrowser: { selectedTab = 1 })
                     .cueLagMiniPlayerInset()
                     .tabItem {
                         Label("紀錄", systemImage: "captions.bubble.fill")
                     }
-                    .tag(1)
+                    .tag(2)
 
                 SettingsView()
                     .cueLagMiniPlayerInset()
                     .tabItem {
                         Label("設定", systemImage: "gearshape.fill")
                     }
-                    .tag(2)
+                    .tag(3)
             }
         }
     }

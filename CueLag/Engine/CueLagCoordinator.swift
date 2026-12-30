@@ -30,6 +30,8 @@ final class SessionShellState: ObservableObject {
 @MainActor
 final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOutputPushDelegate {
     let shell = SessionShellState()
+    let recentStore = RecentWatchStore()
+    private var lastRecentSaveDate: Date = .distantPast
 
     @Published var state: SessionState = .idle {
         didSet {
@@ -171,6 +173,33 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             referer: src.referer,
             detectedAt: src.detectedAt
         )
+        recentStore.updateTitle(for: src, title: title)
+    }
+
+    /// Resumes a recently watched YouTube or Weverse item directly from the Home screen.
+    func openRecentItem(_ item: RecentWatchItem, settings: AppSettings) {
+        if let vid = StreamSource.extractYouTubeVideoID(from: item.urlString), settings.hasValidAPIKey {
+            startFromYouTubeVideoID(
+                videoID: vid,
+                fallbackTitle: item.title,
+                pageURL: URL(string: item.urlString),
+                initialSeekSeconds: item.isLive ? 0 : item.lastPositionSeconds,
+                poToken: nil,
+                cookiesHeader: nil,
+                userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+                settings: settings
+            )
+        } else if item.platform == "HLS" && settings.hasValidAPIKey {
+            startFromURLInput(
+                rawText: item.urlString,
+                cookiesHeader: nil,
+                userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+                settings: settings
+            )
+        } else {
+            isShowingPlayer = false
+            pendingBrowserURL = item.urlString
+        }
     }
 
     /// Handles `cuelag://open?url=<encoded>` deep links from iOS Shortcuts / Share Sheet.
@@ -316,6 +345,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
         activeSettings = settings
         currentSource = source
+        recentStore.recordStart(source: source)
+        lastRecentSaveDate = Date()
         isShowingPlayer = true
         setScreenAwake(true)
         let initialDelay = settings.preferredDelay(isLive: source.isLive)
@@ -356,6 +387,11 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     }
 
     func stopSession(dismissPlayer: Bool = true) {
+        if let src = currentSource, !src.isLive,
+           let sec = player?.currentTime().seconds, sec.isFinite && sec > 3 {
+            recentStore.updateProgress(for: src, seconds: sec)
+        }
+
         pipelineTask?.cancel()
         pipelineTask = nil
 
@@ -902,6 +938,11 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 self.setActiveCue(translated: cue.translatedText, original: cue.originalText, id: cue.id)
             } else {
                 self.setActiveCue(translated: "", original: "", id: nil)
+            }
+
+            if let src = self.currentSource, Date().timeIntervalSince(self.lastRecentSaveDate) >= 5.0 {
+                self.lastRecentSaveDate = Date()
+                self.recentStore.updateProgress(for: src, seconds: sec)
             }
 
             // 2. Keep Scout Player synced with Viewer Player's play/pause, gentle drift healing & manual scrub re-buffering
