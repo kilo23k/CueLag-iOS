@@ -12,32 +12,33 @@ struct YouTubeBrowserView: View {
     @State private var showingManualURLSheet: Bool = false
     @State private var manualURLInput: String = ""
 
-    private var hasBannerToShow: Bool {
-        webController.detectedSource != nil || webController.detectedWatchVideoID != nil
+    /// Strictly show the floating CueLag capsule ONLY when genuinely on a watch/live/shorts page.
+    private var shouldShowFloatingPill: Bool {
+        webController.isOnWatchPage && !webController.pillDismissedForCurrentVideo
     }
 
     var body: some View {
         NavigationStack {
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: .bottomTrailing) {
                 VStack(spacing: 0) {
-                    addressBar
-                    quickLinksBar
+                    compactTopBar
 
                     YouTubeWebViewRepresentable(controller: webController)
                         .ignoresSafeArea(edges: .bottom)
                 }
 
-                if hasBannerToShow {
-                    detectedBanner
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 12)
+                if shouldShowFloatingPill {
+                    floatingCapsulePill
+                        .transition(.scale(scale: 0.85, anchor: .bottomTrailing).combined(with: .opacity))
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 16)
                 }
             }
-            .animation(.spring(response: 0.35, dampingFraction: 0.82), value: hasBannerToShow)
+            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: shouldShowFloatingPill)
             .navigationBarHidden(true)
             .onChange(of: webController.detectedSource) { newSource in
                 if let source = newSource,
+                   webController.isOnWatchPage,
                    settings.autoTakeoverLive,
                    settings.hasValidAPIKey,
                    coordinator.state == .idle,
@@ -51,27 +52,30 @@ struct YouTubeBrowserView: View {
         }
     }
 
-    private var addressBar: some View {
+    // MARK: - Minimalist Single Top Bar
+
+    private var compactTopBar: some View {
         HStack(spacing: 8) {
             Button {
                 webController.goBack()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.body.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 28, height: 28)
             }
             .disabled(!webController.canGoBack)
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.caption)
+                    .font(.caption2)
                     .foregroundColor(.secondary)
 
-                TextField("貼上 YouTube 影片/直播網址或搜尋", text: $addressInput)
+                TextField("貼上 YouTube 網址或搜尋", text: $addressInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .keyboardType(.URL)
                     .submitLabel(.go)
-                    .font(.subheadline)
+                    .font(.footnote)
                     .onSubmit {
                         navigateToInput(addressInput)
                     }
@@ -81,36 +85,79 @@ struct YouTubeBrowserView: View {
                         addressInput = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundColor(.secondary)
+                    }
+                } else {
+                    Button {
+                        if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                            addressInput = clip
+                            navigateToInput(clip)
+                        }
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.caption)
+                            .foregroundColor(.accentColor)
                     }
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 6)
             .background(Color(.secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(Capsule())
 
-            Button {
-                if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                    addressInput = clip
-                    navigateToInput(clip)
+            Menu {
+                Button {
+                    navigateToInput("https://m.youtube.com/live")
+                } label: {
+                    Label("YouTube 直播首頁", systemImage: "dot.radiowaves.left.and.right")
+                }
+
+                Button {
+                    navigateToInput("https://m.youtube.com")
+                } label: {
+                    Label("YouTube 首頁", systemImage: "play.rectangle.fill")
+                }
+
+                Divider()
+
+                Button {
+                    if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                        addressInput = clip
+                        navigateToInput(clip)
+                    }
+                } label: {
+                    Label("貼上剪貼簿網址", systemImage: "doc.on.clipboard")
+                }
+
+                Button {
+                    showingManualURLSheet = true
+                } label: {
+                    Label("手動貼網址直開", systemImage: "link")
+                }
+
+                Divider()
+
+                Button {
+                    webController.forceRescan()
+                } label: {
+                    Label("重新掃描串流", systemImage: "antenna.radiowaves.left.and.right")
+                }
+
+                Button {
+                    webController.reload()
+                } label: {
+                    Label(webController.isLoading ? "停止載入" : "重新整理頁面", systemImage: "arrow.clockwise")
                 }
             } label: {
-                Image(systemName: "doc.on.clipboard")
-                    .font(.body)
-            }
-            .accessibilityLabel("貼上網址")
-
-            Button {
-                webController.reload()
-            } label: {
-                Image(systemName: webController.isLoading ? "xmark" : "arrow.clockwise")
-                    .font(.body)
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+                    .foregroundColor(.primary)
+                    .frame(width: 30, height: 30)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .background(Color(.systemBackground))
         .onChange(of: webController.currentURLString) { updated in
             if !updated.isEmpty {
@@ -119,132 +166,69 @@ struct YouTubeBrowserView: View {
         }
     }
 
-    private var quickLinksBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                quickChip(title: "YouTube 直播", icon: "dot.radiowaves.left.and.right") {
-                    navigateToInput("https://m.youtube.com/live")
-                }
-                quickChip(title: "YouTube 首頁", icon: "play.rectangle.fill") {
-                    navigateToInput("https://m.youtube.com")
-                }
-                quickChip(title: "重新掃描", icon: "antenna.radiowaves.left.and.right") {
-                    webController.forceRescan()
-                }
-                quickChip(title: "貼上網址直開", icon: "link") {
-                    showingManualURLSheet = true
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 8)
-        }
-        .background(Color(.systemBackground))
-    }
+    // MARK: - Compact Floating Capsule Pill (Zero Obstruction)
 
-    private func quickChip(title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.caption2)
-                Text(title)
-                    .font(.caption.weight(.medium))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(.secondarySystemBackground))
-            .foregroundColor(.primary)
-            .clipShape(Capsule())
-        }
-    }
-
-    private var detectedBanner: some View {
+    private var floatingCapsulePill: some View {
         let source = webController.detectedSource
-        let badgeText: String
-        let badgeColor: Color
-        if let src = source {
-            badgeText = src.isLive ? "LIVE" : (src.kind == .hls ? "HLS 影片" : "影片")
-            badgeColor = src.isLive ? .red : .blue
-        } else {
-            badgeText = "YouTube"
-            badgeColor = .purple
-        }
-
-        let displayTitle = source?.title ?? webController.detectedWatchTitle
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(badgeText)
-                    .font(.caption2.weight(.black))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(badgeColor)
-                    .clipShape(Capsule())
-
-                Text(displayTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-
-                Spacer()
-
-                Button {
-                    webController.clearDetectedSource()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(.white.opacity(0.7))
-                        .padding(4)
-                }
+        let isLive = source?.isLive ?? false
+        let badgeColor: Color = source == nil ? .accentColor : (isLive ? .red : .accentColor)
+        let labelText: String = {
+            if !settings.hasValidAPIKey {
+                return "先填 API Key"
             }
+            if let src = source {
+                return src.isLive ? "LIVE · CueLag \(Int(settings.delaySeconds))s" : "CueLag \(Int(settings.delaySeconds))s"
+            }
+            return "CueLag \(Int(settings.delaySeconds))s"
+        }()
 
-            if settings.hasValidAPIKey {
-                Button {
-                    if let src = source {
-                        launchDirectSource(src)
-                    } else if let vid = webController.detectedWatchVideoID {
-                        launchByVideoID(vid, title: displayTitle)
-                    }
-                } label: {
-                    HStack {
-                        Image(systemName: "captions.bubble.fill")
-                        Text(source != nil
-                             ? "開啟 CueLag 延遲字幕（緩衝 \(Int(settings.delaySeconds)) 秒）"
-                             : "解析並開啟 CueLag 延遲字幕（緩衝 \(Int(settings.delaySeconds)) 秒）")
-                            .font(.subheadline.weight(.bold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(Color.accentColor)
-                    .foregroundColor(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-            } else {
-                Button {
+        return HStack(spacing: 0) {
+            Button {
+                if !settings.hasValidAPIKey {
                     onOpenSettings()
-                } label: {
-                    HStack {
-                        Image(systemName: "key.fill")
-                        Text("已偵測到影片！請先點此填入 Gemini API Key")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(Color.orange)
-                    .foregroundColor(.black)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else if let src = source {
+                    launchDirectSource(src)
+                } else if let vid = webController.detectedWatchVideoID {
+                    launchByVideoID(vid, title: webController.detectedWatchTitle)
                 }
+            } label: {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(badgeColor)
+                        .frame(width: 8, height: 8)
+
+                    Image(systemName: "captions.bubble.fill")
+                        .font(.caption.weight(.bold))
+
+                    Text(labelText)
+                        .font(.footnote.weight(.bold))
+                        .lineLimit(1)
+                }
+                .foregroundColor(.white)
+                .padding(.leading, 13)
+                .padding(.trailing, 8)
+                .padding(.vertical, 10)
+            }
+
+            Button {
+                webController.dismissPillForCurrentVideo()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundColor(.white.opacity(0.65))
+                    .padding(.leading, 4)
+                    .padding(.trailing, 11)
+                    .padding(.vertical, 10)
             }
         }
-        .padding(14)
         .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color(red: 0.11, green: 0.12, blue: 0.18).opacity(0.96))
+            Capsule()
+                .fill(Color(red: 0.11, green: 0.12, blue: 0.19).opacity(0.94))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(Color.accentColor.opacity(0.5), lineWidth: 1)
+                    Capsule()
+                        .stroke(badgeColor.opacity(0.7), lineWidth: 1.2)
                 )
-                .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
         )
     }
 
@@ -347,7 +331,7 @@ struct YouTubeBrowserView: View {
     }
 }
 
-// MARK: - WKWebView Controller & Dual Live+VOD Sniffer
+// MARK: - WKWebView Controller & Watch-Page-Only Live+VOD Sniffer
 
 @MainActor
 final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelegate, WKScriptMessageHandler {
@@ -361,6 +345,11 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     @Published var detectedWatchVideoID: String?
     @Published var detectedWatchTitle: String = "YouTube 影片"
     @Published var capturedPoToken: String?
+    @Published var pillDismissedForCurrentVideo: Bool = false
+
+    var isOnWatchPage: Bool {
+        detectedWatchVideoID != nil
+    }
 
     weak var webView: WKWebView?
     private var lastDetectedURLString: String?
@@ -368,10 +357,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
     func load(urlString: String) {
         guard let url = URL(string: urlString) else { return }
-        detectedSource = nil
-        detectedWatchVideoID = nil
-        lastDetectedURLString = nil
-        lastPageVideoID = nil
+        resetWatchState()
         webView?.load(URLRequest(url: url))
     }
 
@@ -387,12 +373,12 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         }
     }
 
-    func clearDetectedSource() {
-        detectedSource = nil
-        detectedWatchVideoID = nil
+    func dismissPillForCurrentVideo() {
+        pillDismissedForCurrentVideo = true
     }
 
     func forceRescan() {
+        pillDismissedForCurrentVideo = false
         webView?.evaluateJavaScript("window.__cueLagScan && window.__cueLagScan();", completionHandler: nil)
     }
 
@@ -415,6 +401,14 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         }
         guard !relevant.isEmpty else { return nil }
         return relevant.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    private func resetWatchState() {
+        detectedSource = nil
+        detectedWatchVideoID = nil
+        lastDetectedURLString = nil
+        lastPageVideoID = nil
+        pillDismissedForCurrentVideo = false
     }
 
     // MARK: - WKNavigationDelegate
@@ -443,26 +437,47 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         }
     }
 
+    private func cleanVideoTitle(_ raw: String) -> String? {
+        let stripped = raw
+            .replacingOccurrences(of: " - YouTube", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty, stripped.lowercased() != "youtube" else { return nil }
+        return stripped
+    }
+
     private func updateWatchPageDetection(pageURLString: String, pageTitle: String) {
         if let vid = StreamSource.extractYouTubeVideoID(from: pageURLString) {
             if lastPageVideoID != vid {
-                // Navigated to a new video/live -> clear stale stream URL from previous video
                 lastPageVideoID = vid
                 lastDetectedURLString = nil
                 detectedSource = nil
+                pillDismissedForCurrentVideo = false
+                detectedWatchTitle = "YouTube 影片"
             }
             detectedWatchVideoID = vid
-            let clean = pageTitle.replacingOccurrences(of: " - YouTube", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty {
-                detectedWatchTitle = clean
+            if let goodTitle = cleanVideoTitle(pageTitle) {
+                detectedWatchTitle = goodTitle
+                // Also upgrade detectedSource's title if it previously defaulted to generic text
+                if let src = detectedSource,
+                   (src.title == "YouTube 影片" || src.title == "YouTube 直播" || src.title == "YouTube") {
+                    detectedSource = StreamSource(
+                        masterURL: src.masterURL,
+                        pageURL: src.pageURL,
+                        title: goodTitle,
+                        kind: src.kind,
+                        isLive: src.isLive,
+                        initialSeekSeconds: src.initialSeekSeconds,
+                        poToken: src.poToken,
+                        cookiesHeader: src.cookiesHeader,
+                        userAgent: src.userAgent,
+                        referer: src.referer
+                    )
+                }
             }
         } else {
-            // Left watch page (back to home/search)
-            if lastPageVideoID != nil {
-                lastPageVideoID = nil
-                detectedWatchVideoID = nil
-                detectedSource = nil
-                lastDetectedURLString = nil
+            // Not a watch/live/shorts page (e.g. homepage feed, search, channel) -> strictly clear!
+            if lastPageVideoID != nil || detectedSource != nil {
+                resetWatchState()
             }
         }
     }
@@ -507,8 +522,13 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         }
 
         if eventType == "media", let urlString = dict["url"] as? String {
+            let pageURLString = dict["pageUrl"] as? String ?? webView?.url?.absoluteString ?? ""
+            // STRICT GUARD: Never capture inline homepage muted preview videos!
+            guard StreamSource.extractYouTubeVideoID(from: pageURLString) != nil else {
+                return
+            }
+
             let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let pageURLString = dict["pageUrl"] as? String
             let kindStr = dict["kind"] as? String ?? "hls"
             let isLive = (dict["isLive"] as? Bool) ?? (kindStr == "hls")
             let currentVideoSec = (dict["currentTime"] as? Double) ?? 0
@@ -531,16 +551,16 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         kind: StreamKind,
         isLive: Bool,
         title: String,
-        pageURLString: String?,
+        pageURLString: String,
         currentVideoSec: Double
     ) async {
-        guard let mediaURL = URL(string: urlString) else { return }
+        // Double-check we are still on a real watch page
+        guard isOnWatchPage, let mediaURL = URL(string: urlString) else { return }
 
         let incomingHasPot = urlString.contains("pot=") || urlString.contains("/pot/")
         let existingHasPot = (detectedSource?.masterURL.absoluteString.contains("pot=") ?? false) ||
                              (detectedSource?.masterURL.absoluteString.contains("/pot/") ?? false)
 
-        // Always allow upgrading from a non-pot URL to a pot-signed URL!
         if let existing = detectedSource, existing.kind == .hls, kind == .directMedia, !(incomingHasPot && !existingHasPot) {
             return
         }
@@ -552,24 +572,22 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         }
         lastDetectedURLString = urlString
 
-        let pageURL = pageURLString.flatMap(URL.init(string:)) ?? webView?.url
-        let urlTime = pageURLString.map(StreamSource.extractStartTimeSeconds) ?? 0
+        let pageURL = URL(string: pageURLString) ?? webView?.url
+        let urlTime = StreamSource.extractStartTimeSeconds(from: pageURLString)
         let seekSec = currentVideoSec > 2.0 ? currentVideoSec : urlTime
         let cookieHeader = await currentCookieHeader(forHost: mediaURL.host ?? "youtube.com")
 
-        let cleanTitle: String
-        if !title.isEmpty {
-            cleanTitle = title.replacingOccurrences(of: " - YouTube", with: "")
-        } else if let webTitle = webView?.title, !webTitle.isEmpty {
-            cleanTitle = webTitle.replacingOccurrences(of: " - YouTube", with: "")
-        } else {
-            cleanTitle = isLive ? "YouTube 直播" : "YouTube 影片"
-        }
+        let bestTitle = cleanVideoTitle(title)
+            ?? cleanVideoTitle(detectedWatchTitle)
+            ?? cleanVideoTitle(webView?.title ?? "")
+            ?? (isLive ? "YouTube 直播" : "YouTube 影片")
+
+        detectedWatchTitle = bestTitle
 
         detectedSource = StreamSource(
             masterURL: mediaURL,
             pageURL: pageURL,
-            title: cleanTitle,
+            title: bestTitle,
             kind: kind,
             isLive: isLive,
             initialSeekSeconds: isLive ? 0 : seekSec,
@@ -581,16 +599,14 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     }
 
     /// Injected at document start:
-    /// 1. Disables ManagedMediaSource & MediaSource so m.youtube.com on iOS 17.1+ falls back from `blob:`
-    ///    to native HLS (.m3u8) for live streams and progressive MP4/HLS for regular VOD videos!
-    /// 2. Tracks SPA navigation (`location.href`) so EVERY watch/live page immediately shows the CueLag card.
-    /// 3. Intercepts ytInitialPlayerResponse, /youtubei/v1/player, fetch/XHR, and <video src>.
+    /// - Disables ManagedMediaSource/MediaSource so m.youtube.com uses native HLS / MP4
+    /// - Strictly ignores homepage/feed inline muted previews (only captures on watch/live/shorts pages!)
+    /// - Extracts the real video title from DOM & player JSON (never generic "YouTube")
     static let snifferScript: String = """
     (function() {
         if (window.__cueLagInstalled) return;
         window.__cueLagInstalled = true;
 
-        // Force m.youtube.com away from blob: ManagedMediaSource onto native iOS HLS / progressive MP4
         try {
             Object.defineProperty(window, 'ManagedMediaSource', { value: undefined, configurable: true });
         } catch (e) {}
@@ -599,6 +615,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         } catch (e) {}
 
         var lastPageHref = '';
+        var lastReportedTitle = '';
 
         function post(obj) {
             try {
@@ -606,23 +623,56 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             } catch (e) {}
         }
 
+        function currentVideoID() {
+            try {
+                var u = new URL(location.href);
+                var v = u.searchParams.get('v');
+                if (v && v.length === 11) return v;
+                var parts = u.pathname.split('/').filter(Boolean);
+                if (parts.length >= 2 && (parts[0] === 'live' || parts[0] === 'shorts' || parts[0] === 'embed') && parts[1].length === 11) {
+                    return parts[1];
+                }
+            } catch (e) {}
+            return null;
+        }
+
+        function bestPageTitle() {
+            try {
+                var vid = currentVideoID();
+                var pr = window.ytInitialPlayerResponse;
+                if (pr && pr.videoDetails && pr.videoDetails.title) {
+                    if (!vid || !pr.videoDetails.videoId || pr.videoDetails.videoId === vid) {
+                        return pr.videoDetails.title;
+                    }
+                }
+                var h2 = document.querySelector('h2.slim-video-information-title, ytm-slim-video-metadata-section-renderer h2, h1.title');
+                if (h2 && h2.innerText && h2.innerText.trim().length > 0) {
+                    return h2.innerText.trim();
+                }
+            } catch (e) {}
+            return document.title || '';
+        }
+
         function reportPageIfChanged() {
             var href = location.href || '';
-            if (href !== lastPageHref) {
+            var title = bestPageTitle();
+            if (href !== lastPageHref || (currentVideoID() && title !== lastReportedTitle && title.toLowerCase() !== 'youtube')) {
                 lastPageHref = href;
-                post({ type: 'page', pageUrl: href, title: document.title || '' });
+                lastReportedTitle = title;
+                post({ type: 'page', pageUrl: href, title: title });
             }
         }
 
         function reportMedia(url, kind, isLive, title, currentTime) {
-            if (!url || typeof url !== 'string') return;
-            if (url.indexOf('blob:') === 0) return;
+            if (!url || typeof url !== 'string' || url.indexOf('blob:') === 0) return;
+            // Strict watch-page guard: never report homepage feed previews!
+            if (!currentVideoID()) return;
             post({
                 type: 'media',
                 url: url,
                 kind: kind,
                 isLive: !!isLive,
-                title: title || document.title || '',
+                title: title || bestPageTitle(),
                 pageUrl: location.href || '',
                 currentTime: typeof currentTime === 'number' ? currentTime : 0
             });
@@ -647,8 +697,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
         function extractPoTokenFromBody(body) {
             try {
-                if (!body || typeof body !== 'string') return;
-                if (body.indexOf('poToken') === -1) return;
+                if (!body || typeof body !== 'string' || body.indexOf('poToken') === -1) return;
                 var parsed = JSON.parse(body);
                 var tok = parsed && parsed.serviceIntegrityDimensions && parsed.serviceIntegrityDimensions.poToken;
                 if (tok) reportPoToken(tok);
@@ -658,12 +707,12 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         function classifyAndReportURL(url, title, currentTime) {
             if (!url || typeof url !== 'string' || url.indexOf('blob:') === 0) return;
             extractPoTokenFromURL(url);
+            if (!currentVideoID()) return;
             var lower = url.toLowerCase();
             if (lower.indexOf('.m3u8') !== -1 || lower.indexOf('/api/manifest/hls_') !== -1) {
                 var likelyLive = lower.indexOf('live') !== -1 || lower.indexOf('hls_variant') !== -1;
                 reportMedia(url, 'hls', likelyLive, title, currentTime);
             } else if (lower.indexOf('googlevideo.com/videoplayback') !== -1 && lower.indexOf('mime=video') !== -1) {
-                // Only capture muxed videoplayback (has itag=18/22 or no separate audio-only marker)
                 if (lower.indexOf('mime=audio') === -1) {
                     reportMedia(url, 'direct', false, title, currentTime);
                 }
@@ -673,10 +722,13 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         function inspectPlayerJSON(obj) {
             try {
                 if (!obj || typeof obj !== 'object') return;
+                var vid = currentVideoID();
+                if (!vid) return;
+                var details = obj.videoDetails || {};
+                if (details.videoId && details.videoId !== vid) return;
                 var sd = obj.streamingData;
                 if (!sd) return;
-                var details = obj.videoDetails || {};
-                var title = details.title || document.title || '';
+                var title = details.title || bestPageTitle();
                 var isLive = !!(details.isLive || details.isLiveContent);
 
                 if (sd.hlsManifestUrl) {
@@ -709,25 +761,25 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
         window.__cueLagScan = function() {
             reportPageIfChanged();
+            if (!currentVideoID()) return;
             if (window.ytInitialPlayerResponse) {
                 inspectPlayerJSON(window.ytInitialPlayerResponse);
             }
             document.querySelectorAll('video').forEach(function(v) {
                 var ct = (typeof v.currentTime === 'number' && isFinite(v.currentTime)) ? v.currentTime : 0;
-                if (v.currentSrc) classifyAndReportURL(v.currentSrc, document.title, ct);
-                if (v.src) classifyAndReportURL(v.src, document.title, ct);
+                if (v.currentSrc) classifyAndReportURL(v.currentSrc, bestPageTitle(), ct);
+                if (v.src) classifyAndReportURL(v.src, bestPageTitle(), ct);
             });
             document.querySelectorAll('source').forEach(function(s) {
-                if (s.src) classifyAndReportURL(s.src, document.title, 0);
+                if (s.src) classifyAndReportURL(s.src, bestPageTitle(), 0);
             });
         };
 
-        // 1. Hook window.fetch
         var origFetch = window.fetch;
         if (origFetch) {
             window.fetch = function(input, init) {
                 var reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
-                if (reqUrl) classifyAndReportURL(reqUrl, document.title, 0);
+                if (reqUrl) classifyAndReportURL(reqUrl, bestPageTitle(), 0);
                 if (init && typeof init.body === 'string') extractPoTokenFromBody(init.body);
 
                 var p = origFetch.apply(this, arguments);
@@ -750,12 +802,11 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             };
         }
 
-        // 2. Hook XMLHttpRequest
         var origOpen = XMLHttpRequest.prototype.open;
         var origSend = XMLHttpRequest.prototype.send;
         XMLHttpRequest.prototype.open = function(method, url) {
             this.__cueLagUrl = (typeof url === 'string') ? url : String(url || '');
-            classifyAndReportURL(this.__cueLagUrl, document.title, 0);
+            classifyAndReportURL(this.__cueLagUrl, bestPageTitle(), 0);
             return origOpen.apply(this, arguments);
         };
         XMLHttpRequest.prototype.send = function(body) {
@@ -777,7 +828,6 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             return origSend.apply(this, arguments);
         };
 
-        // 3. Hook HTMLMediaElement.prototype.src
         try {
             var srcDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
             if (srcDesc && srcDesc.set) {
@@ -785,18 +835,17 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                     configurable: true,
                     get: function() { return srcDesc.get.call(this); },
                     set: function(val) {
-                        classifyAndReportURL(val, document.title, 0);
+                        classifyAndReportURL(val, bestPageTitle(), 0);
                         return srcDesc.set.call(this, val);
                     }
                 });
             }
         } catch (e) {}
 
-        // 4. Hook SPA navigation + video load events
         document.addEventListener('DOMContentLoaded', window.__cueLagScan);
         document.addEventListener('play', window.__cueLagScan, true);
         document.addEventListener('loadedmetadata', window.__cueLagScan, true);
-        setInterval(window.__cueLagScan, 1500);
+        setInterval(window.__cueLagScan, 1200);
     })();
     """
 }

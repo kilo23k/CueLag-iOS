@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import SwiftUI
+import UIKit
 
 struct CueLagPlayerView: View {
     @EnvironmentObject var settings: AppSettings
@@ -92,7 +93,9 @@ struct CueLagPlayerView: View {
     private var videoStage: some View {
         ZStack {
             if let player = coordinator.player, coordinator.state == .playing {
-                NativeAVPlayerView(player: player)
+                NativeAVPlayerView(player: player) { burnInActive in
+                    coordinator.setPiPOrFullscreenActive(burnInActive)
+                }
             } else {
                 Rectangle()
                     .fill(Color(red: 0.07, green: 0.08, blue: 0.13))
@@ -183,7 +186,7 @@ struct CueLagPlayerView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
-                Text(coordinator.state == .playing ? "等待語音翻譯同步中…" : " ")
+                Text(coordinator.state == .playing && coordinator.cues.isEmpty ? "等待語音翻譯同步中…" : " ")
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.45))
             }
@@ -323,23 +326,37 @@ struct CueLagPlayerView: View {
                     }
 
                     ForEach(coordinator.cues) { cue in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(cue.formattedElapsed)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundColor(.accentColor)
-                                Text(cue.translatedText)
-                                    .font(.subheadline)
-                                    .foregroundColor(.white)
+                        let isActive = coordinator.activeCueID == cue.id
+                        let canSeek = (coordinator.currentSource?.isLive == false)
+                        Button {
+                            if canSeek {
+                                coordinator.seekToCue(cue)
                             }
-                            if settings.showBilingualOverlay && !cue.originalText.isEmpty {
-                                Text(cue.originalText)
-                                    .font(.caption2)
-                                    .foregroundColor(.white.opacity(0.55))
-                                    .padding(.leading, 44)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(cue.formattedElapsed)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(isActive ? .yellow : .accentColor)
+                                    Text(cue.translatedText)
+                                        .font(.subheadline.weight(isActive ? .semibold : .regular))
+                                        .foregroundColor(isActive ? .yellow : .white)
+                                        .multilineTextAlignment(.leading)
+                                    Spacer(minLength: 0)
+                                }
+                                if settings.showBilingualOverlay && !cue.originalText.isEmpty {
+                                    Text(cue.originalText)
+                                        .font(.caption2)
+                                        .foregroundColor(.white.opacity(0.55))
+                                        .padding(.leading, 44)
+                                        .multilineTextAlignment(.leading)
+                                }
                             }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 4)
+                            .background(isActive ? Color.accentColor.opacity(0.18) : Color.clear)
                         }
-                        .padding(.horizontal, 14)
+                        .buttonStyle(.plain)
                         .id(cue.id)
                     }
                 }
@@ -357,14 +374,20 @@ struct CueLagPlayerView: View {
     }
 }
 
-// MARK: - Native AVPlayerViewController (Full PiP + WebVTT Support)
+// MARK: - Native AVPlayerViewController (Full PiP + Fullscreen Subtitle Burn-In Delegate)
 
 struct NativeAVPlayerView: UIViewControllerRepresentable {
     let player: AVPlayer
+    var onBurnInStateChange: (Bool) -> Void = { _ in }
+
+    func makeCoordinator() -> PlayerViewCoordinator {
+        PlayerViewCoordinator(onBurnInStateChange: onBurnInStateChange)
+    }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
+        controller.delegate = context.coordinator
         controller.showsPlaybackControls = true
         controller.allowsPictureInPicturePlayback = true
         controller.canStartPictureInPictureAutomaticallyFromInline = true
@@ -374,8 +397,51 @@ struct NativeAVPlayerView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        context.coordinator.onBurnInStateChange = onBurnInStateChange
         if uiViewController.player !== player {
             uiViewController.player = player
+        }
+    }
+
+    final class PlayerViewCoordinator: NSObject, AVPlayerViewControllerDelegate {
+        var onBurnInStateChange: (Bool) -> Void
+        private var isInPiP = false
+        private var isInFullscreen = false
+
+        init(onBurnInStateChange: @escaping (Bool) -> Void) {
+            self.onBurnInStateChange = onBurnInStateChange
+        }
+
+        private func notify() {
+            onBurnInStateChange(isInPiP || isInFullscreen)
+        }
+
+        func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            isInPiP = true
+            notify()
+        }
+
+        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            isInPiP = false
+            notify()
+        }
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
+        ) {
+            isInFullscreen = true
+            notify()
+        }
+
+        func playerViewController(
+            _ playerViewController: AVPlayerViewController,
+            willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
+        ) {
+            coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                self?.isInFullscreen = false
+                self?.notify()
+            }
         }
     }
 }

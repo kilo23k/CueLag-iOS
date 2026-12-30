@@ -21,6 +21,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     @Published var player: AVPlayer?
     @Published var activeTranslatedText: String = ""
     @Published var activeOriginalText: String = ""
+    @Published var activeCueID: UUID?
     @Published var livePreviewText: String = ""
     @Published var cues: [SubtitleCue] = []
     @Published var geminiConnected: Bool = false
@@ -30,6 +31,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
     let subtitleStore = SubtitleStore()
     private lazy var proxyServer = LocalHLSProxyServer(subtitleStore: subtitleStore)
+    private lazy var pipCompositor = PiPSubtitleCompositor(subtitleStore: subtitleStore)
     private var geminiClient: GeminiLiveClient?
     private var vodScout: VODAudioTapScout?
     private var pipelineTask: Task<Void, Never>?
@@ -175,9 +177,12 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         cues = []
         activeTranslatedText = ""
         activeOriginalText = ""
+        activeCueID = nil
         livePreviewText = ""
         processedSegmentsCount = 0
         cachedInitSegments.removeAll()
+        pipCompositor.resetCache()
+        pipCompositor.setBurnInEnabled(false)
         currentAudioCursorPTS90k = 0
         activeTurnStartPTS90k = nil
         pendingInputText = ""
@@ -221,7 +226,10 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         player = nil
 
         proxyServer.stop()
+        pipCompositor.setBurnInEnabled(false)
+        pipCompositor.resetCache()
         geminiConnected = false
+        activeCueID = nil
         state = .idle
         if dismissPlayer {
             isShowingPlayer = false
@@ -236,6 +244,27 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
     func updateSubtitleOffset(_ newOffset: Double) {
         subtitleStore.setSubtitleOffset(newOffset)
+    }
+
+    func setPiPOrFullscreenActive(_ active: Bool) {
+        pipCompositor.setBurnInEnabled(active)
+    }
+
+    /// Jumps playback directly to a tapped transcript cue (supported on non-live VODs).
+    func seekToCue(_ cue: SubtitleCue) {
+        guard let source = currentSource, !source.isLive, let viewer = player else { return }
+        let targetSec = max(0, Double(cue.startPTS90k) / 90000.0)
+        let cm = CMTime(seconds: targetSec, preferredTimescale: 600)
+        viewer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+        activeTranslatedText = cue.translatedText
+        activeOriginalText = cue.originalText
+        activeCueID = cue.id
+        if let scout = vodScout {
+            let lead = activeSettings?.delaySeconds ?? 10.0
+            scout.seek(toSeconds: targetSec + min(lead, 4.0))
+            scout.resume()
+        }
+        log("已點擊逐字稿跳轉至 \(cue.formattedElapsed)")
     }
 
     func resyncPlayerToCurrentDelay() {
@@ -554,6 +583,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         let resolvedURL = source.applyingPoToken(to: source.masterURL)
         let asset = AVURLAsset(url: resolvedURL, options: ["AVURLAssetHTTPHeaderFieldsKey": source.headers(for: resolvedURL)])
         let item = AVPlayerItem(asset: asset)
+        // Attach real-time CoreImage subtitle compositor so system PiP & Fullscreen also render subtitles on MP4 VODs!
+        item.videoComposition = pipCompositor.makeVideoComposition(for: asset)
         let newPlayer = AVPlayer(playerItem: item)
         newPlayer.automaticallyWaitsToMinimizeStalling = true
         newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
@@ -570,14 +601,16 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             let sec = cmTime.seconds
             guard sec.isFinite && sec >= 0 else { return }
 
-            // 1. Update in-app synchronized bilingual subtitles
+            // 1. Update in-app synchronized movie subtitles
             let pts90k = UInt64((sec * 90000.0).rounded())
             if let cue = self.subtitleStore.activeCue(atPTS90k: pts90k) {
                 self.activeTranslatedText = cue.translatedText
                 self.activeOriginalText = cue.originalText
+                self.activeCueID = cue.id
             } else {
                 self.activeTranslatedText = ""
                 self.activeOriginalText = ""
+                self.activeCueID = nil
             }
 
             // 2. Keep Scout Player synced with Viewer Player's play/pause & big scrub seeks
@@ -667,7 +700,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
         case .outputTranscriptDelta(let delta):
             if activeTurnStartPTS90k == nil {
-                let latencyTicks: UInt64 = 162_000
+                let latencyTicks: UInt64 = 144_000 // ~1.6s model latency compensation
                 activeTurnStartPTS90k = currentAudioCursorPTS90k > latencyTicks
                     ? currentAudioCursorPTS90k - latencyTicks
                     : currentAudioCursorPTS90k
@@ -675,8 +708,10 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             pendingOutputText += delta
             livePreviewText = pendingOutputText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            if shouldCommitIntermediateChunk(pendingOutputText) {
-                commitPendingCue()
+            // Movie-subtitle mode: slice off complete short lines (~10–20 CJK chars) as soon as punctuation lands
+            while let (readyLine, remainingTail) = SubtitleChunker.popReadyMoviePrefix(from: pendingOutputText, maxUnits: 19) {
+                commitMovieLines(translatedText: readyLine, originalText: pendingInputText, keepTail: remainingTail)
+                pendingInputText = ""
             }
 
         case .turnComplete:
@@ -704,14 +739,44 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         }
     }
 
-    private func shouldCommitIntermediateChunk(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 16 else { return false }
-        let elapsedSinceLast = Date().timeIntervalSince(lastCueCommitDate)
-        if elapsedSinceLast >= 3.0, let lastChar = trimmed.last, "。？！!?…\n".contains(lastChar) {
-            return true
+    private func commitMovieLines(translatedText: String, originalText: String, keepTail: String) {
+        let lines = SubtitleChunker.splitIntoMovieLines(translatedText, maxUnits: 19)
+        pendingOutputText = keepTail
+        lastCueCommitDate = Date()
+
+        guard !lines.isEmpty else {
+            if keepTail.isEmpty { activeTurnStartPTS90k = nil }
+            return
         }
-        return trimmed.count >= 42
+
+        let latencyComp: UInt64 = 90_000 // ~1.0s tail compensation
+        let endPTS = currentAudioCursorPTS90k > latencyComp ? currentAudioCursorPTS90k - latencyComp : currentAudioCursorPTS90k
+        let startPTS = activeTurnStartPTS90k ?? (endPTS > 180_000 ? endPTS - 180_000 : 0)
+
+        let distributed = SubtitleChunker.distributeTimings(
+            lines: lines,
+            turnStartPTS90k: startPTS,
+            turnEndPTS90k: max(endPTS, startPTS &+ 144_000)
+        )
+
+        var lastEndPTS = endPTS
+        for (idx, item) in distributed.enumerated() {
+            let cue = subtitleStore.appendCue(
+                startPTS90k: item.startPTS90k,
+                endPTS90k: item.endPTS90k,
+                originalText: idx == 0 ? originalText : "",
+                translatedText: item.text
+            )
+            cues.append(cue)
+            livePreviewText = item.text
+            lastEndPTS = cue.endPTS90k
+        }
+
+        if keepTail.isEmpty {
+            activeTurnStartPTS90k = nil
+        } else {
+            activeTurnStartPTS90k = lastEndPTS
+        }
     }
 
     private func commitPendingCue() {
@@ -720,25 +785,13 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
         pendingOutputText = ""
         pendingInputText = ""
-        lastCueCommitDate = Date()
 
         guard !translated.isEmpty else {
             activeTurnStartPTS90k = nil
             return
         }
 
-        let endPTS = currentAudioCursorPTS90k > 90_000 ? currentAudioCursorPTS90k - 90_000 : currentAudioCursorPTS90k
-        let startPTS = activeTurnStartPTS90k ?? (endPTS > 180_000 ? endPTS - 180_000 : 0)
-        activeTurnStartPTS90k = nil
-
-        let cue = subtitleStore.appendCue(
-            startPTS90k: startPTS,
-            endPTS90k: max(endPTS, startPTS &+ 180_000),
-            originalText: original,
-            translatedText: translated
-        )
-        cues.append(cue)
-        livePreviewText = translated
+        commitMovieLines(translatedText: translated, originalText: original, keepTail: "")
     }
 
     // MARK: - AVPlayer & Legible Output (HLS In-App + Native PiP Sync)
@@ -793,8 +846,10 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             self.activeTranslatedText = joined
             if joined.isEmpty {
                 self.activeOriginalText = ""
+                self.activeCueID = nil
             } else if let matched = self.subtitleStore.findBestCue(matchingTranslatedText: joined) {
                 self.activeOriginalText = matched.originalText
+                self.activeCueID = matched.id
             }
         }
     }

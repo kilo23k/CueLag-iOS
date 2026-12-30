@@ -87,6 +87,10 @@ final class AppSettings: ObservableObject {
         didSet { UserDefaults.standard.set(glossaryText, forKey: "glossaryText") }
     }
 
+    @Published var selectedPresetIDs: Set<String> {
+        didSet { UserDefaults.standard.set(Array(selectedPresetIDs), forKey: "selectedPresetIDs") }
+    }
+
     var effectiveModelID: String {
         if modelPreset == GeminiModelPreset.custom.rawValue {
             let trimmed = customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -116,25 +120,48 @@ final class AppSettings: ObservableObject {
         self.autoTakeoverLive = ud.object(forKey: "autoTakeoverLive") as? Bool ?? false
         self.echoTargetLanguage = ud.object(forKey: "echoTargetLanguage") as? Bool ?? false
         self.glossaryText = ud.string(forKey: "glossaryText") ?? """
-        # 自訂專有名詞詞庫（一行一條，例如：原文 = 譯名）
-        # 系統會在建立 Gemini Live 翻譯連線時一併載入
-        Weverse = Weverse
-        comeback = 回歸
+        # 額外自訂詞庫（一行一條，例如：原文 = 譯名）
+        # 可直接勾選上方 K-pop / VTuber 預設詞庫包
         """
+        let savedPresets = ud.stringArray(forKey: "selectedPresetIDs") ?? ["kpop-general"]
+        self.selectedPresetIDs = Set(savedPresets)
+    }
+
+    func togglePreset(_ presetID: String) {
+        if selectedPresetIDs.contains(presetID) {
+            selectedPresetIDs.remove(presetID)
+        } else {
+            selectedPresetIDs.insert(presetID)
+        }
     }
 
     func buildSystemInstruction() -> String {
-        let cleanedGlossary = glossaryText
+        var glossaryBlocks: [String] = []
+
+        for preset in GlossaryPresets.all where selectedPresetIDs.contains(preset.id) {
+            glossaryBlocks.append(preset.entries)
+        }
+
+        let cleanedCustom = glossaryText
             .split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !$0.hasPrefix("#") }
             .joined(separator: "\n")
+        if !cleanedCustom.isEmpty {
+            glossaryBlocks.append(cleanedCustom)
+        }
 
         let langName = targetLanguage.displayName
-        var instruction = "Translate spoken livestream speech naturally and concisely into conversational \(langName) suitable for live subtitles. Keep sentences short, natural, and accurate for casual fan livestream chatting."
+        var instruction = """
+        Translate spoken livestream speech into crisp, natural movie-style \(langName) subtitles.
+        Rules:
+        - Keep every sentence short and punchy (ideally 10 to 18 characters per sentence) with clear punctuation (。？！，).
+        - Omit meaningless repetitive filler stutters so subtitles read smoothly.
+        - Preserve fan names, member names, and proper nouns accurately.
+        """
 
-        if !cleanedGlossary.isEmpty {
-            instruction += "\n\nAlways follow this custom terminology glossary:\n\(cleanedGlossary)"
+        if !glossaryBlocks.isEmpty {
+            instruction += "\n\nAlways follow this terminology & name glossary:\n" + glossaryBlocks.joined(separator: "\n")
         }
         return instruction
     }

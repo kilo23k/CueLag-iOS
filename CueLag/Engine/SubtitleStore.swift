@@ -85,22 +85,34 @@ final class SubtitleStore {
         let cleanTranslated = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanOriginal = originalText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // Guarantee comfortable readable duration (at least 2.2s, at most 6.5s)
-        let minDur90k: UInt64 = 198_000 // 2.2s
-        let maxDur90k: UInt64 = 585_000 // 6.5s
+        // Guarantee comfortable movie-subtitle duration (1.6s min, 4.5s max)
+        let minDur90k: UInt64 = 144_000 // 1.6s
+        let maxDur90k: UInt64 = 405_000 // 4.5s
         let rawDur = endPTS90k > startPTS90k ? (endPTS90k - startPTS90k) : minDur90k
         let clampedDur = min(max(rawDur, minDur90k), maxDur90k)
-        let finalEnd = startPTS90k &+ clampedDur
+
+        // Prevent hard overlap with previous cue so movie lines swap cleanly one-by-one
+        var adjustedStart = startPTS90k
+        if var prev = cues.last, prev.endPTS90k > adjustedStart {
+            if adjustedStart > prev.startPTS90k &+ 54_000 { // Keep at least 0.6s for previous line
+                prev.endPTS90k = adjustedStart &- 4_500
+                cues[cues.count - 1] = prev
+            } else {
+                adjustedStart = prev.endPTS90k &+ 4_500
+            }
+        }
+
+        let finalEnd = adjustedStart &+ clampedDur
 
         let elapsed: Double
-        if let anchor = anchorPTS90k, startPTS90k >= anchor {
-            elapsed = Double(startPTS90k - anchor) / 90000.0
+        if let anchor = anchorPTS90k, adjustedStart >= anchor {
+            elapsed = Double(adjustedStart - anchor) / 90000.0
         } else {
-            elapsed = 0
+            elapsed = Double(adjustedStart) / 90000.0
         }
 
         let cue = SubtitleCue(
-            startPTS90k: startPTS90k,
+            startPTS90k: adjustedStart,
             endPTS90k: finalEnd,
             originalText: cleanOriginal,
             translatedText: cleanTranslated,
@@ -130,11 +142,21 @@ final class SubtitleStore {
         lock.unlock()
 
         let now = Int64(pts90k)
-        return snapshot.last { cue in
+        // 1. Exact overlap match
+        if let exact = snapshot.last(where: { cue in
             let start = Int64(cue.startPTS90k) + offsetTicks
             let end = Int64(cue.endPTS90k) + offsetTicks
             return now >= start && now <= end
+        }) {
+            return exact
         }
+
+        // 2. Short 0.65s trailing grace window prevents distracting blank flickers between back-to-back lines
+        let graceTicks: Int64 = 58_500 // 0.65s
+        return snapshot.last(where: { cue in
+            let end = Int64(cue.endPTS90k) + offsetTicks
+            return now > end && now <= end + graceTicks
+        })
     }
 
     /// Generates an RFC 8216 compliant WebVTT segment aligned to the media segment's 90kHz PTS.

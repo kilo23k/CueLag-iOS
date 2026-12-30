@@ -91,13 +91,42 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 8)], spacing: 8) {
+                        ForEach(GlossaryPresets.all) { preset in
+                            let selected = settings.selectedPresetIDs.contains(preset.id)
+                            Button {
+                                settings.togglePreset(preset.id)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.caption2)
+                                    Text(preset.name)
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 7)
+                                .background(selected ? Color.accentColor.opacity(0.24) : Color(.secondarySystemBackground))
+                                .foregroundColor(selected ? .accentColor : .primary)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(selected ? Color.accentColor : Color.clear, lineWidth: 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
                     TextEditor(text: $settings.glossaryText)
                         .font(.caption.monospaced())
-                        .frame(minHeight: 130)
+                        .frame(minHeight: 110)
                 } header: {
-                    Text("自訂翻譯詞庫（人名 / 團體 / 專有名詞）")
+                    Text("K-pop / VTuber 快捷詞庫包與自訂詞庫")
                 } footer: {
-                    Text("一行一條（例如：원영 = 員瑛），井字號 # 開頭為註解。會在每次開啟直播連線時自動載入。")
+                    Text("點選上方團體即可一鍵載入成員名與粉絲名（例如勾選 NMIXX 可避免 NSWER 被誤聽成 ENGENE）；下方可繼續補充自訂詞彙，一行一條。")
                 }
 
                 Section("診斷日誌（實測除錯用）") {
