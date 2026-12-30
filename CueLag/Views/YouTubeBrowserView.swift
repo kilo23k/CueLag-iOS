@@ -44,6 +44,7 @@ struct YouTubeBrowserView: View {
                     }
 
                     YouTubeWebViewRepresentable(controller: webController)
+                        .ignoresSafeArea(edges: .bottom)
                 }
 
                 if shouldShowFloatingPill {
@@ -57,7 +58,11 @@ struct YouTubeBrowserView: View {
                         .padding(.bottom, 14)
                 }
             }
-            .background(Color(.systemBackground).ignoresSafeArea())
+            .toolbar(webController.isTabBarHidden ? .hidden : .visible, for: .tabBar)
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.22),
+                value: webController.isTabBarHidden
+            )
             .animation(
                 reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.84),
                 value: shouldShowFloatingPill
@@ -67,6 +72,9 @@ struct YouTubeBrowserView: View {
                 value: showClipboardURLBanner
             )
             .navigationBarHidden(true)
+            .onDisappear {
+                webController.isTabBarHidden = false
+            }
             .onAppear {
                 checkClipboardURLSafely()
                 consumePendingBrowserURLIfNeeded()
@@ -309,6 +317,16 @@ struct YouTubeBrowserView: View {
                 } label: {
                     Label(webController.isLoading ? "停止載入" : "重新整理頁面", systemImage: webController.isLoading ? "xmark" : "arrow.clockwise")
                 }
+
+                Button {
+                    CueLagHaptics.selection()
+                    webController.isTabBarHidden.toggle()
+                } label: {
+                    Label(
+                        webController.isTabBarHidden ? "顯示底部導覽列" : "收起底部導覽列",
+                        systemImage: webController.isTabBarHidden ? "rectangle.bottomthird.inset.filled" : "arrow.down.to.line"
+                    )
+                }
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)
@@ -538,7 +556,7 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
 // MARK: - WKWebView Controller (YouTube Watch-Page Guard + Weverse Live Full Support)
 
 @MainActor
-final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
     static let mobileSafariUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
 
@@ -546,6 +564,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     @Published var canGoBack: Bool = false
     @Published var isLoading: Bool = false
     @Published var estimatedProgress: Double = 0.0
+    @Published var isTabBarHidden: Bool = false
     @Published var detectedSource: StreamSource?
     @Published var detectedWatchVideoID: String?
     @Published var isOnWeverseLivePage: Bool = false
@@ -575,8 +594,35 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     func load(urlString: String) {
         guard let url = URL(string: urlString) else { return }
         resetWatchState()
+        isTabBarHidden = false
         currentURLString = urlString
         webView?.load(URLRequest(url: url))
+    }
+
+    @objc func handleWebScrollPan(_ recognizer: UIPanGestureRecognizer) {
+        guard recognizer.state == .changed else { return }
+        let translation = recognizer.translation(in: recognizer.view)
+        // Ignore horizontal swipes (back/forward navigation gestures or horizontal carousels)
+        guard abs(translation.y) > abs(translation.x) * 1.35 else { return }
+
+        if translation.y < -36 {
+            // Finger moving up -> scrolling down -> tuck bottom Tab Bar away cleanly
+            if !isTabBarHidden {
+                isTabBarHidden = true
+            }
+        } else if translation.y > 36 {
+            // Finger moving down -> scrolling up -> bring bottom Tab Bar back
+            if isTabBarHidden {
+                isTabBarHidden = false
+            }
+        }
+    }
+
+    nonisolated func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
     }
 
     func goBack() {
@@ -1245,6 +1291,14 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         webView.backgroundColor = .systemBackground
         webView.scrollView.backgroundColor = .systemBackground
+        webView.scrollView.alwaysBounceVertical = true
+
+        // Passive simultaneous pan recognizer: hides bottom Tab Bar on scroll-down (even over fixed cookie modals!)
+        // without touching WKWebView's internal scrollView.delegate.
+        let pan = UIPanGestureRecognizer(target: controller, action: #selector(YouTubeWebController.handleWebScrollPan(_:)))
+        pan.cancelsTouchesInView = false
+        pan.delegate = controller
+        webView.addGestureRecognizer(pan)
 
         controller.webView = webView
         if let initialURL = URL(string: controller.currentURLString) {
