@@ -481,15 +481,7 @@ struct CueLagPlayerView: View {
                             .foregroundColor(.primary)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 40)
-                            .background {
-                                if reduceTransparency {
-                                    Capsule().fill(Color(.secondarySystemBackground))
-                                } else {
-                                    Capsule().fill(.regularMaterial)
-                                }
-                            }
-                            .overlay(Capsule().stroke(Color(.separator).opacity(0.5), lineWidth: 0.5))
-                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                            .cueLagFloatingCapsuleGlass(reduceTransparency: reduceTransparency)
                     }
                     .buttonStyle(.plain)
                     .padding(.trailing, 14)

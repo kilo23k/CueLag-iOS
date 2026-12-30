@@ -6,35 +6,155 @@ struct RootTabView: View {
     @EnvironmentObject var coordinator: CueLagCoordinator
     @State private var selectedTab: Int = 0
 
+    private var isMiniPlayerVisible: Bool {
+        coordinator.state != .idle && !coordinator.isShowingPlayer
+    }
+
     var body: some View {
-        TabView(selection: $selectedTab) {
-            YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
-                .cueLagMiniPlayerInset()
-                .tabItem {
-                    Label("瀏覽", systemImage: "play.tv.fill")
-                }
-                .tag(0)
+        rootTabContainer
+            .tint(Color.accentColor)
+            .fullScreenCover(isPresented: $coordinator.isShowingPlayer) {
+                CueLagPlayerView()
+                    .environmentObject(settings)
+                    .environmentObject(coordinator)
+            }
+    }
 
-            TranscriptArchiveView(onOpenBrowser: { selectedTab = 0 })
-                .cueLagMiniPlayerInset()
-                .tabItem {
-                    Label("紀錄", systemImage: "captions.bubble.fill")
+    @ViewBuilder
+    private var rootTabContainer: some View {
+        if #available(iOS 26.1, *) {
+            // Native iOS 26 Liquid Glass floating Tab Bar + official Liquid Glass Bottom Accessory mini-player
+            TabView(selection: $selectedTab) {
+                Tab("瀏覽", systemImage: "play.tv.fill", value: 0) {
+                    YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
                 }
-                .tag(1)
+                Tab("紀錄", systemImage: "captions.bubble.fill", value: 1) {
+                    TranscriptArchiveView(onOpenBrowser: { selectedTab = 0 })
+                }
+                Tab("設定", systemImage: "gearshape.fill", value: 2) {
+                    SettingsView()
+                }
+            }
+            .tabBarMinimizeBehavior(.onScrollDown)
+            .tabViewBottomAccessory(isEnabled: isMiniPlayerVisible) {
+                NativeGlassMiniPlayerAccessory()
+                    .environmentObject(coordinator)
+            }
+        } else if #available(iOS 26.0, *) {
+            // Native iOS 26.0 Liquid Glass floating Tab Bar + Liquid Glass mini-player inset
+            TabView(selection: $selectedTab) {
+                Tab("瀏覽", systemImage: "play.tv.fill", value: 0) {
+                    YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
+                        .cueLagMiniPlayerInset()
+                }
+                Tab("紀錄", systemImage: "captions.bubble.fill", value: 1) {
+                    TranscriptArchiveView(onOpenBrowser: { selectedTab = 0 })
+                        .cueLagMiniPlayerInset()
+                }
+                Tab("設定", systemImage: "gearshape.fill", value: 2) {
+                    SettingsView()
+                        .cueLagMiniPlayerInset()
+                }
+            }
+            .tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            // iOS 16–18 fallback with standard translucent material
+            TabView(selection: $selectedTab) {
+                YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
+                    .cueLagMiniPlayerInset()
+                    .tabItem {
+                        Label("瀏覽", systemImage: "play.tv.fill")
+                    }
+                    .tag(0)
 
-            SettingsView()
-                .cueLagMiniPlayerInset()
-                .tabItem {
-                    Label("設定", systemImage: "gearshape.fill")
+                TranscriptArchiveView(onOpenBrowser: { selectedTab = 0 })
+                    .cueLagMiniPlayerInset()
+                    .tabItem {
+                        Label("紀錄", systemImage: "captions.bubble.fill")
+                    }
+                    .tag(1)
+
+                SettingsView()
+                    .cueLagMiniPlayerInset()
+                    .tabItem {
+                        Label("設定", systemImage: "gearshape.fill")
+                    }
+                    .tag(2)
+            }
+        }
+    }
+}
+
+// MARK: - iOS 26.1+ Official Liquid Glass Tab Bar Bottom Accessory Mini-Player
+
+@available(iOS 26.1, *)
+private struct NativeGlassMiniPlayerAccessory: View {
+    @EnvironmentObject var coordinator: CueLagCoordinator
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button {
+                CueLagHaptics.impact(.light)
+                coordinator.isShowingPlayer = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: coordinator.geminiConnected ? "waveform" : "antenna.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.accentColor)
+                        .frame(width: 28, height: 28)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            Text(coordinator.currentSource?.title ?? "CueLag 進行中")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+
+                            if placement != .inline && coordinator.currentSource?.isLive == true {
+                                Text("LIVE")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.red.opacity(0.18))
+                                    .foregroundColor(.red)
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        if placement != .inline {
+                            Text(
+                                coordinator.activeTranslatedText.isEmpty
+                                    ? (coordinator.geminiConnected ? "點擊返回延遲字幕播放器" : "正在重新連線 Gemini…")
+                                    : coordinator.activeTranslatedText
+                            )
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
                 }
-                .tag(2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回 CueLag 播放器")
+
+            Button {
+                CueLagHaptics.impact(.rigid)
+                coordinator.stopSession(dismissPlayer: true)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("結束播放與翻譯")
         }
-        .tint(Color.accentColor)
-        .fullScreenCover(isPresented: $coordinator.isShowingPlayer) {
-            CueLagPlayerView()
-                .environmentObject(settings)
-                .environmentObject(coordinator)
-        }
+        .padding(.horizontal, 14)
     }
 }
 
@@ -139,26 +259,62 @@ private struct CueLagMiniPlayerInset: ViewModifier {
         .padding(.leading, 10)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
-        .background {
-            if reduceTransparency {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color(.secondarySystemBackground))
-            } else {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(.regularMaterial)
-            }
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(Color(.separator).opacity(0.5), lineWidth: 0.5)
-        )
-        .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
+        .cueLagFloatingGlass(cornerRadius: 16, reduceTransparency: reduceTransparency)
     }
 }
 
 extension View {
     func cueLagMiniPlayerInset() -> some View {
         modifier(CueLagMiniPlayerInset())
+    }
+
+    @ViewBuilder
+    func cueLagFloatingGlass(cornerRadius: CGFloat, reduceTransparency: Bool) -> some View {
+        if reduceTransparency {
+            self
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(Color(.secondarySystemBackground))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(Color(.separator).opacity(0.5), lineWidth: 0.5)
+                )
+                .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
+        } else if #available(iOS 26.0, *) {
+            self.glassEffect(
+                Glass.regular.interactive(),
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+        } else {
+            self
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(.regularMaterial)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(Color(.separator).opacity(0.5), lineWidth: 0.5)
+                )
+                .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
+        }
+    }
+
+    @ViewBuilder
+    func cueLagFloatingCapsuleGlass(reduceTransparency: Bool) -> some View {
+        if reduceTransparency {
+            self
+                .background(Capsule().fill(Color(.secondarySystemBackground)))
+                .overlay(Capsule().stroke(Color(.separator).opacity(0.45), lineWidth: 0.5))
+                .shadow(color: Color.black.opacity(0.22), radius: 10, y: 4)
+        } else if #available(iOS 26.0, *) {
+            self.glassEffect(Glass.regular.interactive(), in: Capsule())
+        } else {
+            self
+                .background(Capsule().fill(.regularMaterial))
+                .overlay(Capsule().stroke(Color(.separator).opacity(0.45), lineWidth: 0.5))
+                .shadow(color: Color.black.opacity(0.22), radius: 10, y: 4)
+        }
     }
 }
 

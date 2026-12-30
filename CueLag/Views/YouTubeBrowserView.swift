@@ -272,20 +272,7 @@ struct YouTubeBrowserView: View {
             .accessibilityLabel("隱藏此影片的 CueLag 提示")
         }
         .padding(4)
-        .background {
-            if reduceTransparency {
-                Capsule()
-                    .fill(Color(.secondarySystemBackground))
-            } else {
-                Capsule()
-                    .fill(.regularMaterial)
-            }
-        }
-        .overlay(
-            Capsule()
-                .stroke(Color(.separator).opacity(0.45), lineWidth: 0.5)
-        )
-        .shadow(color: Color.black.opacity(0.22), radius: 12, y: 5)
+        .cueLagFloatingCapsuleGlass(reduceTransparency: reduceTransparency)
     }
 
     private var manualURLSheet: some View {
