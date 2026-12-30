@@ -736,15 +736,18 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         function bestPageTitle() {
             try {
                 var vid = currentVideoID();
+                if (vid && window.__cueLagTitleByVid && window.__cueLagTitleByVid[vid]) {
+                    return window.__cueLagTitleByVid[vid];
+                }
                 var pr = window.ytInitialPlayerResponse;
                 if (pr && pr.videoDetails && pr.videoDetails.title) {
                     if (!vid || !pr.videoDetails.videoId || pr.videoDetails.videoId === vid) {
                         return pr.videoDetails.title;
                     }
                 }
-                var h2 = document.querySelector('h2.slim-video-information-title, ytm-slim-video-metadata-section-renderer h2, h1.title');
-                if (h2 && h2.innerText && h2.innerText.trim().length > 0) {
-                    return h2.innerText.trim();
+                var el = document.querySelector('.slim-video-information-title, ytm-slim-video-information-renderer h2, ytm-slim-video-metadata-section-renderer h2, h1.title');
+                if (el && el.innerText && el.innerText.trim().length > 0) {
+                    return el.innerText.trim();
                 }
                 var og = document.querySelector('meta[property="og:title"], meta[name="title"]');
                 if (og && og.content && og.content.trim().length > 0) {
@@ -826,6 +829,11 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                 if (!vid) return;
                 var details = obj.videoDetails || {};
                 if (details.videoId && details.videoId !== vid) return;
+                if (details.title && vid) {
+                    window.__cueLagTitleByVid = window.__cueLagTitleByVid || {};
+                    window.__cueLagTitleByVid[vid] = details.title;
+                    reportPageIfChanged();
+                }
                 var sd = obj.streamingData;
                 if (!sd) return;
                 var title = details.title || bestPageTitle();

@@ -461,6 +461,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
             var processedSequences = Set<Int>()
             var playerStarted = false
+            var variantKeeperStarted = false
             var accumulatedLiveSeconds = 0.0
             let localMasterURL = localBaseURL.appendingPathComponent("master.m3u8")
 
@@ -477,8 +478,9 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     }
 
                     proxyServer.ingestSegments(playlistID: audioPlaylistID, mediaPlaylist: mediaPlaylist)
-                    if !playerStarted && !mediaPlaylist.isEnded {
-                        await proxyServer.prefetchVideoPlaylists(excluding: audioPlaylistID)
+                    if !mediaPlaylist.isEnded && !variantKeeperStarted {
+                        variantKeeperStarted = true
+                        proxyServer.startLiveVariantKeeper(excluding: audioPlaylistID)
                     }
 
                     let segmentsToProcess: [HLSMediaSegment]
@@ -566,10 +568,14 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
                             if !playerStarted {
                                 let currentTarget = activeSettings?.delaySeconds ?? targetDelay
-                                // Require both enough translated lead AND enough segments in proxy history so the delayed window starts smoothly!
+                                // Require enough translated lead AND at least 3 contiguous playable segments
+                                // inside the delayed window so AVPlayer never hits an immediate buffer underrun!
                                 let proxyHistorySec = proxyServer.bufferedDurationSeconds(playlistID: audioPlaylistID)
-                                let minRequiredHistory = mediaPlaylist.isEnded ? 0.0 : (currentTarget + Double(mediaPlaylist.targetDuration) * 2.0)
-                                let readyToPlay = (accumulatedLiveSeconds >= currentTarget && proxyHistorySec >= minRequiredHistory)
+                                let delayedSegCount = proxyServer.delayedWindowSegmentCount(playlistID: audioPlaylistID)
+                                let minRequiredHistory = mediaPlaylist.isEnded ? 0.0 : (currentTarget + Double(mediaPlaylist.targetDuration) * 3.0)
+                                let readyToPlay = (accumulatedLiveSeconds >= currentTarget
+                                    && proxyHistorySec >= minRequiredHistory
+                                    && (mediaPlaylist.isEnded || delayedSegCount >= 3))
                                     || (mediaPlaylist.isEnded && seg == segmentsToProcess.last)
                                 if readyToPlay {
                                     playerStarted = true
@@ -578,9 +584,12 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                                         localMasterURL: localMasterURL,
                                         initialSeekSeconds: mediaPlaylist.isEnded ? source.initialSeekSeconds : 0
                                     )
-                                    log("延遲緩衝完成（超前 \(String(format: "%.1f", accumulatedLiveSeconds))s，清單深度 \(String(format: "%.1f", proxyHistorySec))s），開始同步播放！")
+                                    log("延遲緩衝完成（超前 \(String(format: "%.1f", accumulatedLiveSeconds))s，清單深度 \(String(format: "%.1f", proxyHistorySec))s，可用視窗 \(delayedSegCount) 片），開始同步播放！")
                                 } else {
-                                    state = .buffering(elapsed: min(accumulatedLiveSeconds, currentTarget), target: currentTarget)
+                                    let windowProgress = mediaPlaylist.isEnded ? 1.0 : min(1.0, Double(delayedSegCount) / 3.0)
+                                    let leadProgress = min(1.0, accumulatedLiveSeconds / max(1.0, currentTarget))
+                                    let visualElapsed = min(currentTarget * 0.96, currentTarget * (leadProgress * 0.75 + windowProgress * 0.25))
+                                    state = .buffering(elapsed: visualElapsed, target: currentTarget)
                                 }
                             }
                         } catch {
@@ -784,7 +793,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             geminiClient?.sendPCM16kChunk(chunk)
             offset = end
 
-            try? await Task.sleep(nanoseconds: 85_000_000)
+            // Gentle ~1.8x realtime burst pacing so download + decode + upload stays ahead of live!
+            try? await Task.sleep(nanoseconds: 55_000_000)
         }
     }
 

@@ -63,6 +63,8 @@ final class LocalHLSProxyServer {
     }
 
     private var lastRefreshDate: [Int: Date] = [:]
+    private var backgroundPollerTask: Task<Void, Never>?
+    private var loggedFirstServePlaylists: Set<Int> = []
 
     func start() async throws -> URL {
         stop()
@@ -107,6 +109,8 @@ final class LocalHLSProxyServer {
     }
 
     func stop() {
+        backgroundPollerTask?.cancel()
+        backgroundPollerTask = nil
         listener?.cancel()
         listener = nil
         stateLock.lock()
@@ -118,6 +122,7 @@ final class LocalHLSProxyServer {
         playlistVersions.removeAll()
         endedPlaylists.removeAll()
         lastRefreshDate.removeAll()
+        loggedFirstServePlaylists.removeAll()
         publishedEndSeq = nil
         poToken = nil
         stateLock.unlock()
@@ -143,6 +148,7 @@ final class LocalHLSProxyServer {
         playlistVersions.removeAll()
         endedPlaylists.removeAll()
         lastRefreshDate.removeAll()
+        loggedFirstServePlaylists.removeAll()
         publishedEndSeq = nil
         primaryTimelinePlaylistID = primaryAudioPlaylistID
 
@@ -230,6 +236,7 @@ final class LocalHLSProxyServer {
     func resetPublishedEdgeForResync() {
         stateLock.lock()
         publishedEndSeq = nil
+        loggedFirstServePlaylists.removeAll()
         stateLock.unlock()
     }
 
@@ -238,6 +245,37 @@ final class LocalHLSProxyServer {
         defer { stateLock.unlock() }
         let list = segmentHistory[playlistID] ?? []
         return list.reduce(0.0) { $0 + $1.duration }
+    }
+
+    /// Returns how many contiguous playable segments are currently ready in the delayed window.
+    /// AVPlayer needs at least 3 contiguous segments on initial live startup to avoid immediate stall.
+    func delayedWindowSegmentCount(playlistID: Int) -> Int {
+        stateLock.lock()
+        let history = segmentHistory[playlistID] ?? []
+        let delay = delaySeconds
+        let isVOD = endedPlaylists.contains(playlistID)
+        let sharedEnd = publishedEndSeq
+        stateLock.unlock()
+        if isVOD { return history.count }
+        return selectDelayedWindow(from: history, delay: delay, sharedEndSeq: sharedEnd).count
+    }
+
+    /// Keeps ALL video variant playlists continuously refreshed in the background (~1KB .m3u8 text only)
+    /// so ABR switches between 480p / 720p / 1080p NEVER hit a sequence gap in segmentHistory!
+    func startLiveVariantKeeper(excluding audioPlaylistID: Int) {
+        backgroundPollerTask?.cancel()
+        backgroundPollerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.prefetchVideoPlaylists(excluding: audioPlaylistID)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+            }
+        }
+    }
+
+    func stopLiveVariantKeeper() {
+        backgroundPollerTask?.cancel()
+        backgroundPollerTask = nil
     }
 
     /// Pre-warms video variant playlists (lightweight ~1KB .m3u8 text only) during initial live buffering
@@ -470,10 +508,29 @@ final class LocalHLSProxyServer {
         // Find index of segment <= targetEndSeq
         let endIdx = segments.lastIndex(where: { $0.sequence <= targetEndSeq }) ?? (segments.count - 1)
 
-        // Serve a generous 6-segment sliding window ending cleanly at endIdx (NEVER jumping ahead to live edge!)
-        let windowCount = 6
-        let startIdx = max(0, endIdx - (windowCount - 1))
+        // Walk backward up to 6 segments ONLY across strictly contiguous sequence numbers (RFC 8216!)
+        // A non-contiguous gap inside #EXT-X-MEDIA-SEQUENCE corrupts AVPlayer's segment clock and stalls playback.
+        let maxWindowCount = 6
+        var startIdx = endIdx
+        while startIdx > 0 && (endIdx - startIdx + 1) < maxWindowCount {
+            if segments[startIdx].sequence == segments[startIdx - 1].sequence + 1 {
+                startIdx -= 1
+            } else {
+                break
+            }
+        }
         return Array(segments[startIdx...endIdx])
+    }
+
+    private func applyingPoTokenIfNeeded(to url: URL, token: String?) -> URL {
+        guard let token, !token.isEmpty,
+              (url.host ?? "").lowercased().contains("googlevideo.com"),
+              !url.absoluteString.contains("pot=") && !url.absoluteString.contains("/pot/") else {
+            return url
+        }
+        let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+        let sep = url.absoluteString.contains("?") ? "&" : "?"
+        return URL(string: "\(url.absoluteString)\(sep)pot=\(encoded)") ?? url
     }
 
     private func buildDelayedMediaPlaylist(playlistID: Int) -> String? {
@@ -482,15 +539,24 @@ final class LocalHLSProxyServer {
         let targetDur = targetDurations[playlistID] ?? 4
         let version = max(6, playlistVersions[playlistID] ?? 6)
         let delay = delaySeconds
+        let token = poToken
         let isVOD = endedPlaylists.contains(playlistID)
         if !isVOD && publishedEndSeq == nil && !history.isEmpty {
             publishedEndSeq = computeDelayedEndSeq(from: history, delay: delay)
         }
         let sharedEnd = publishedEndSeq
+        let shouldLogFirst = !loggedFirstServePlaylists.contains(playlistID)
+        if shouldLogFirst && !history.isEmpty {
+            loggedFirstServePlaylists.insert(playlistID)
+        }
         stateLock.unlock()
 
         let window = isVOD ? history : selectDelayedWindow(from: history, delay: delay, sharedEndSeq: sharedEnd)
         guard let first = window.first else { return nil }
+
+        if shouldLogFirst, let last = window.last {
+            onProxyLog?("代理輸出畫質軌 #\(playlistID)：視窗 #\(first.sequence)...#\(last.sequence)（共 \(window.count) 片，歷史 \(history.count) 片）")
+        }
 
         var lines: [String] = []
         lines.append("#EXTM3U")
@@ -513,14 +579,16 @@ final class LocalHLSProxyServer {
                 lastKeyLine = key
             }
             if let mapURI = seg.initMapURI, mapURI != lastMapURI {
-                lines.append("#EXT-X-MAP:URI=\"\(mapURI.absoluteString)\"")
+                let resolvedMap = applyingPoTokenIfNeeded(to: mapURI, token: token)
+                lines.append("#EXT-X-MAP:URI=\"\(resolvedMap.absoluteString)\"")
                 lastMapURI = mapURI
             }
             if let pdt = seg.programDateTime {
                 lines.append("#EXT-X-PROGRAM-DATE-TIME:\(pdt)")
             }
             lines.append(String(format: "#EXTINF:%.3f,", seg.duration))
-            lines.append(seg.uri.absoluteString)
+            let resolvedSegURI = applyingPoTokenIfNeeded(to: seg.uri, token: token)
+            lines.append(resolvedSegURI.absoluteString)
         }
 
         if isVOD {
@@ -533,8 +601,11 @@ final class LocalHLSProxyServer {
     private func buildSubtitlePlaylist() -> String {
         stateLock.lock()
         let primaryID = primaryTimelinePlaylistID
-        let history = segmentHistory[primaryID] ?? segmentHistory.values.first ?? []
-        let targetDur = targetDurations[primaryID] ?? 4
+        // Always track the freshest sequence history across ALL variants so /subtitles.m3u8
+        // stays 100% lock-stepped with video even if audio transcription momentarily slows down!
+        let freshestHistory = segmentHistory.values.max { ($0.last?.sequence ?? -1) < ($1.last?.sequence ?? -1) }
+        let history = freshestHistory ?? segmentHistory[primaryID] ?? []
+        let targetDur = targetDurations[primaryID] ?? targetDurations.values.first ?? 4
         let delay = delaySeconds
         let isVOD = endedPlaylists.contains(primaryID)
         let sharedEnd = publishedEndSeq

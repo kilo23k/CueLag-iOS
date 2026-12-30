@@ -197,7 +197,7 @@ final class VODAudioTapScout {
             }
         )
 
-        var tapRef: Unmanaged<MTAudioProcessingTap>?
+        var tapRef: MTAudioProcessingTap?
         let createStatus = MTAudioProcessingTapCreate(
             kCFAllocatorDefault,
             &callbacks,
@@ -211,7 +211,7 @@ final class VODAudioTapScout {
         }
 
         let inputParams = AVMutableAudioMixInputParameters(track: audioTrack)
-        inputParams.audioTapProcessor = createdTap.takeRetainedValue()
+        inputParams.audioTapProcessor = createdTap
 
         let audioMix = AVMutableAudioMix()
         audioMix.inputParameters = [inputParams]
