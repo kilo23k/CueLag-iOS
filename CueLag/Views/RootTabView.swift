@@ -3,22 +3,26 @@ import UIKit
 
 struct RootTabView: View {
     @EnvironmentObject var settings: AppSettings
-    @EnvironmentObject var coordinator: CueLagCoordinator
+    let coordinator: CueLagCoordinator
+    @ObservedObject var shell: SessionShellState
     @State private var selectedTab: Int = 0
 
-    private var hasActiveSession: Bool {
-        coordinator.state != .idle
+    private var playerCoverBinding: Binding<Bool> {
+        Binding(
+            get: { shell.isShowingPlayer },
+            set: { coordinator.isShowingPlayer = $0 }
+        )
     }
 
     var body: some View {
         rootTabContainer
             .tint(Color.accentColor)
-            .onChange(of: coordinator.pendingBrowserURL) { newURL in
+            .onChange(of: shell.pendingBrowserURL) { newURL in
                 if let newURL, !newURL.isEmpty {
                     selectedTab = 0
                 }
             }
-            .fullScreenCover(isPresented: $coordinator.isShowingPlayer) {
+            .fullScreenCover(isPresented: playerCoverBinding) {
                 CueLagPlayerView()
                     .environmentObject(settings)
                     .environmentObject(coordinator)
@@ -28,8 +32,8 @@ struct RootTabView: View {
     @ViewBuilder
     private var rootTabContainer: some View {
         if #available(iOS 26.1, *) {
-            // Native iOS 26 Liquid Glass floating Tab Bar + official Liquid Glass Bottom Accessory mini-player
-            // Keep accessory enabled for the entire active session so presenting fullScreenCover never races teardown!
+            // Native iOS 26 Liquid Glass floating Tab Bar + official Apple Music-style Bottom Accessory mini-player.
+            // Observes ONLY low-frequency `shell` so streaming captions never interrupt accessory touch gestures!
             TabView(selection: $selectedTab) {
                 Tab("瀏覽", systemImage: "play.tv.fill", value: 0) {
                     YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
@@ -42,8 +46,19 @@ struct RootTabView: View {
                 }
             }
             .tabBarMinimizeBehavior(.onScrollDown)
-            .tabViewBottomAccessory(isEnabled: hasActiveSession) {
-                NativeGlassMiniPlayerAccessory(coordinator: coordinator)
+            .tabViewBottomAccessory(isEnabled: shell.hasActiveSession) {
+                NativeGlassMiniPlayerAccessory(
+                    shell: shell,
+                    coordinator: coordinator,
+                    onOpenPlayer: {
+                        CueLagHaptics.impact(.light)
+                        coordinator.isShowingPlayer = true
+                    },
+                    onStopSession: {
+                        CueLagHaptics.impact(.rigid)
+                        coordinator.stopSession(dismissPlayer: true)
+                    }
+                )
             }
         } else if #available(iOS 26.0, *) {
             // Native iOS 26.0 Liquid Glass floating Tab Bar + Liquid Glass mini-player inset
@@ -90,86 +105,83 @@ struct RootTabView: View {
     }
 }
 
-// MARK: - iOS 26.1+ Official Liquid Glass Tab Bar Bottom Accessory Mini-Player
+// MARK: - iOS 26.1+ Official Liquid Glass Tab Bar Bottom Accessory Mini-Player (WWDC25 Apple Music Pattern)
 
 @available(iOS 26.1, *)
 private struct NativeGlassMiniPlayerAccessory: View {
-    @ObservedObject var coordinator: CueLagCoordinator
+    @ObservedObject var shell: SessionShellState
+    let coordinator: CueLagCoordinator
+    let onOpenPlayer: () -> Void
+    let onStopSession: () -> Void
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button {
-                CueLagHaptics.impact(.light)
-                coordinator.isShowingPlayer = true
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: coordinator.geminiConnected ? "waveform" : "antenna.radiowaves.left.and.right")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.accentColor)
-                        .frame(width: 28, height: 28)
+        HStack(spacing: 10) {
+            Image(systemName: shell.geminiConnected ? "waveform" : "antenna.radiowaves.left.and.right")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.accentColor)
+                .frame(width: 28, height: 28)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        HStack(spacing: 5) {
-                            Text(coordinator.currentSource?.title ?? "CueLag 進行中")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundColor(.primary)
-                                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(shell.title)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
 
-                            if placement != .inline && coordinator.currentSource?.isLive == true {
-                                Text("LIVE")
-                                    .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.red.opacity(0.18))
-                                    .foregroundColor(.red)
-                                    .clipShape(Capsule())
-                            }
-                        }
-
-                        if placement != .inline {
-                            Text(
-                                coordinator.activeTranslatedText.isEmpty
-                                    ? (coordinator.geminiConnected ? "點擊返回延遲字幕播放器" : "正在重新連線 Gemini…")
-                                    : coordinator.activeTranslatedText
-                            )
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                        }
+                    if placement != .inline && shell.isLive {
+                        Text("LIVE")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.18))
+                            .foregroundColor(.red)
+                            .clipShape(Capsule())
                     }
-
-                    Spacer(minLength: 4)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+
+                if placement != .inline {
+                    MiniPlayerSubtitleLeaf(coordinator: coordinator, geminiConnected: shell.geminiConnected)
+                }
             }
-            .tint(.primary)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .highPriorityGesture(
-                TapGesture().onEnded {
-                    CueLagHaptics.impact(.light)
-                    coordinator.isShowingPlayer = true
-                }
-            )
-            .accessibilityLabel("返回 CueLag 播放器")
 
-            Button {
-                CueLagHaptics.impact(.rigid)
-                coordinator.stopSession(dismissPlayer: true)
-            } label: {
+            Spacer(minLength: 4)
+
+            Button(action: onStopSession) {
                 Image(systemName: "xmark")
                     .font(.footnote.weight(.semibold))
                     .foregroundColor(.secondary)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
-            .tint(.secondary)
+            .buttonStyle(.borderless)
             .accessibilityLabel("結束播放與翻譯")
         }
         .padding(.horizontal, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onOpenPlayer()
+        }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel("返回 CueLag 播放器")
+    }
+}
+
+/// Isolated leaf view so live caption text updates never re-render the outer mini-player gesture container.
+private struct MiniPlayerSubtitleLeaf: View {
+    @ObservedObject var coordinator: CueLagCoordinator
+    let geminiConnected: Bool
+
+    var body: some View {
+        Text(
+            coordinator.activeTranslatedText.isEmpty
+                ? (geminiConnected ? "點擊返回延遲字幕播放器" : "正在重新連線 Gemini…")
+                : coordinator.activeTranslatedText
+        )
+        .font(.caption2)
+        .foregroundColor(.secondary)
+        .lineLimit(1)
     }
 }
 

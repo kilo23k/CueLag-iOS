@@ -12,25 +12,77 @@ enum SessionState: Equatable {
     case error(String)
 }
 
+/// Lightweight, low-frequency shell state observed by RootTabView & the iOS 26 Liquid Glass mini-player
+/// so high-frequency streaming transcript/log updates NEVER rebuild TabView or cancel mini-player taps!
+@MainActor
+final class SessionShellState: ObservableObject {
+    @Published var hasActiveSession: Bool = false
+    @Published var isShowingPlayer: Bool = false
+    @Published var title: String = "CueLag 進行中"
+    @Published var isLive: Bool = false
+    @Published var geminiConnected: Bool = false
+    @Published var pendingBrowserURL: String?
+}
+
 /// Master orchestrator supporting BOTH:
-/// 1. HLS Streams (YouTube Live + HLS VODs) via LocalHLSProxyServer + AudioExtractor + WebVTT PiP
+/// 1. HLS Streams (YouTube Live + Weverse Live + HLS VODs) via LocalHLSProxyServer + AudioExtractor + WebVTT PiP
 /// 2. Direct Progressive Media (Regular YouTube MP4 VODs) via silent ahead-of-playback VODAudioTapScout
 @MainActor
 final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOutputPushDelegate {
-    @Published var state: SessionState = .idle
-    @Published var currentSource: StreamSource?
+    let shell = SessionShellState()
+
+    @Published var state: SessionState = .idle {
+        didSet {
+            let active = (state != .idle)
+            if shell.hasActiveSession != active {
+                shell.hasActiveSession = active
+            }
+        }
+    }
+    @Published var currentSource: StreamSource? {
+        didSet {
+            let newTitle = currentSource?.title ?? "CueLag 進行中"
+            let newLive = currentSource?.isLive ?? false
+            if shell.title != newTitle { shell.title = newTitle }
+            if shell.isLive != newLive { shell.isLive = newLive }
+        }
+    }
     @Published var player: AVPlayer?
     @Published var activeTranslatedText: String = ""
     @Published var activeOriginalText: String = ""
     @Published var activeCueID: UUID?
     @Published var livePreviewText: String = ""
     @Published var cues: [SubtitleCue] = []
-    @Published var geminiConnected: Bool = false
+    @Published var geminiConnected: Bool = false {
+        didSet {
+            if shell.geminiConnected != geminiConnected {
+                shell.geminiConnected = geminiConnected
+            }
+        }
+    }
     @Published var processedSegmentsCount: Int = 0
     @Published var diagnosticLogs: [String] = []
-    @Published var isShowingPlayer: Bool = false
+    @Published var isShowingPlayer: Bool = false {
+        didSet {
+            if shell.isShowingPlayer != isShowingPlayer {
+                shell.isShowingPlayer = isShowingPlayer
+            }
+        }
+    }
     /// Used by `cuelag://open?url=...` when the target needs the logged-in built-in browser (e.g. Weverse Live).
-    @Published var pendingBrowserURL: String?
+    @Published var pendingBrowserURL: String? {
+        didSet {
+            if shell.pendingBrowserURL != pendingBrowserURL {
+                shell.pendingBrowserURL = pendingBrowserURL
+            }
+        }
+    }
+
+    private func setActiveCue(translated: String, original: String, id: UUID?) {
+        if activeTranslatedText != translated { activeTranslatedText = translated }
+        if activeOriginalText != original { activeOriginalText = original }
+        if activeCueID != id { activeCueID = id }
+    }
 
     var currentSessionIsLive: Bool {
         currentSource?.isLive ?? true
@@ -382,13 +434,9 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         if currentSource?.kind == .directMedia, let sec = player?.currentTime().seconds, sec.isFinite && sec >= 0 {
             let pts90k = UInt64((sec * 90000.0).rounded())
             if let cue = subtitleStore.activeCue(atPTS90k: pts90k) {
-                activeTranslatedText = cue.translatedText
-                activeOriginalText = cue.originalText
-                activeCueID = cue.id
+                setActiveCue(translated: cue.translatedText, original: cue.originalText, id: cue.id)
             } else {
-                activeTranslatedText = ""
-                activeOriginalText = ""
-                activeCueID = nil
+                setActiveCue(translated: "", original: "", id: nil)
             }
         }
     }
@@ -848,16 +896,12 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             let sec = cmTime.seconds
             guard sec.isFinite && sec >= 0 else { return }
 
-            // 1. Update in-app synchronized movie subtitles
+            // 1. Update in-app synchronized movie subtitles (deduplicated to avoid 30Hz SwiftUI rebuilds!)
             let pts90k = UInt64((sec * 90000.0).rounded())
             if let cue = self.subtitleStore.activeCue(atPTS90k: pts90k) {
-                self.activeTranslatedText = cue.translatedText
-                self.activeOriginalText = cue.originalText
-                self.activeCueID = cue.id
+                self.setActiveCue(translated: cue.translatedText, original: cue.originalText, id: cue.id)
             } else {
-                self.activeTranslatedText = ""
-                self.activeOriginalText = ""
-                self.activeCueID = nil
+                self.setActiveCue(translated: "", original: "", id: nil)
             }
 
             // 2. Keep Scout Player synced with Viewer Player's play/pause, gentle drift healing & manual scrub re-buffering
@@ -1201,13 +1245,12 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         let joined = strings.map(\.string).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.activeTranslatedText = joined
             if joined.isEmpty {
-                self.activeOriginalText = ""
-                self.activeCueID = nil
+                self.setActiveCue(translated: "", original: "", id: nil)
             } else if let matched = self.subtitleStore.findBestCue(matchingTranslatedText: joined) {
-                self.activeOriginalText = matched.originalText
-                self.activeCueID = matched.id
+                self.setActiveCue(translated: joined, original: matched.originalText, id: matched.id)
+            } else {
+                self.setActiveCue(translated: joined, original: "", id: nil)
             }
         }
     }

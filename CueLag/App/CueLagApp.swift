@@ -12,7 +12,7 @@ struct CueLagApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootTabView()
+            RootTabView(coordinator: coordinator, shell: coordinator.shell)
                 .environmentObject(settings)
                 .environmentObject(coordinator)
                 .onOpenURL { incomingURL in
