@@ -160,23 +160,36 @@ final class SubtitleStore {
     }
 
     /// Generates an RFC 8216 compliant WebVTT segment aligned to the media segment's 90kHz PTS.
+    /// Extrapolates continuously from the nearest known segment PTS so AVPlayer NEVER sees a jarring MPEGTS:0 jump!
     func renderWebVTT(forSequence sequence: Int, fallbackDuration: Double) -> String {
         lock.lock()
-        let timing = segmentTimings[sequence]
+        let exactTiming = segmentTimings[sequence]
+        let nearestRef: SegmentTiming? = exactTiming ?? segmentTimings.values.min(by: { abs($0.sequence - sequence) < abs($1.sequence - sequence) })
         let offsetTicks = Int64((subtitleOffsetSeconds * 90000.0).rounded())
         let snapshotCues = cues
         lock.unlock()
 
-        guard let timing else {
-            return "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000\n\n"
+        let resolvedStartPTS: UInt64
+        let segDur: Double
+        if let exact = exactTiming {
+            resolvedStartPTS = exact.startPTS90k
+            segDur = max(0.5, exact.duration > 0 ? exact.duration : fallbackDuration)
+        } else if let ref = nearestRef {
+            let refDur = max(0.5, ref.duration > 0 ? ref.duration : fallbackDuration)
+            let deltaSegs = Int64(sequence - ref.sequence)
+            let est = Int64(ref.startPTS90k) + deltaSegs * Int64((refDur * 90000.0).rounded())
+            resolvedStartPTS = UInt64(max(0, est))
+            segDur = max(0.5, fallbackDuration)
+        } else {
+            let est = max(0, sequence) * Int((max(1.0, fallbackDuration) * 90000.0).rounded())
+            return "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:\(est),LOCAL:00:00:00.000\n\n"
         }
 
-        let segStart = Int64(timing.startPTS90k)
-        let segDur = max(0.5, timing.duration > 0 ? timing.duration : fallbackDuration)
+        let segStart = Int64(resolvedStartPTS)
         let segEnd = segStart + Int64((segDur * 90000.0).rounded())
 
         var out = "WEBVTT\n"
-        out += "X-TIMESTAMP-MAP=MPEGTS:\(timing.startPTS90k),LOCAL:00:00:00.000\n\n"
+        out += "X-TIMESTAMP-MAP=MPEGTS:\(resolvedStartPTS),LOCAL:00:00:00.000\n\n"
 
         for cue in snapshotCues {
             guard !cue.translatedText.isEmpty else { continue }

@@ -29,6 +29,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
     private let stateLock = NSLock()
     private var isSetupComplete = false
     private var isClosed = false
+    private var didEmitDisconnect = false
     private var lastAudioSendDate = Date()
     private var keepaliveTask: Task<Void, Never>?
 
@@ -42,6 +43,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         stateLock.lock()
         isClosed = false
         isSetupComplete = false
+        didEmitDisconnect = false
         stateLock.unlock()
 
         let encodedKey = config.apiKey
@@ -129,6 +131,19 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         sendSetupMessage()
     }
 
+    private func emitDisconnectedOnce(_ reason: String) {
+        stateLock.lock()
+        let shouldEmit = !isClosed && !didEmitDisconnect
+        isSetupComplete = false
+        if shouldEmit {
+            didEmitDisconnect = true
+        }
+        stateLock.unlock()
+        if shouldEmit {
+            eventHandler(.disconnected(reason))
+        }
+    }
+
     func urlSession(
         _ session: URLSession,
         webSocketTask: URLSessionWebSocketTask,
@@ -136,24 +151,12 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
         reason: Data?
     ) {
         let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? "code \(closeCode.rawValue)"
-        stateLock.lock()
-        let closed = isClosed
-        isSetupComplete = false
-        stateLock.unlock()
-        if !closed {
-            eventHandler(.disconnected("WebSocket 已關閉（\(reasonStr)）"))
-        }
+        emitDisconnectedOnce("WebSocket 已關閉（\(reasonStr)）")
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
-        stateLock.lock()
-        let closed = isClosed
-        isSetupComplete = false
-        stateLock.unlock()
-        if !closed {
-            eventHandler(.disconnected("連線中斷：\(error.localizedDescription)"))
-        }
+        emitDisconnectedOnce("連線中斷：\(error.localizedDescription)")
     }
 
     // MARK: - Protocol Handshake & Receive Loop
@@ -238,13 +241,7 @@ final class GeminiLiveClient: NSObject, URLSessionWebSocketDelegate {
                 self.receiveNextMessage()
 
             case .failure(let error):
-                self.stateLock.lock()
-                let wasClosed = self.isClosed
-                self.isSetupComplete = false
-                self.stateLock.unlock()
-                if !wasClosed {
-                    self.eventHandler(.disconnected("接收失敗：\(error.localizedDescription)"))
-                }
+                self.emitDisconnectedOnce("接收失敗：\(error.localizedDescription)")
             }
         }
     }

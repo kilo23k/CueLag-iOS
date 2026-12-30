@@ -18,6 +18,11 @@ final class LocalHLSProxyServer {
     private var endedPlaylists: Set<Int> = []
     private var primaryTimelinePlaylistID: Int = 0
     private var delaySeconds: Double = 10.0
+    /// Monotonic delayed live edge sequence shared across ALL video variants and subtitles.m3u8
+    /// so AVPlayer NEVER sees the live edge regress or stall on duplicate final segments!
+    private var publishedEndSeq: Int?
+    private var poToken: String?
+    var onProxyLog: ((String) -> Void)?
 
     private let subtitleStore: SubtitleStore
     private let urlSession: URLSession
@@ -108,6 +113,8 @@ final class LocalHLSProxyServer {
         targetDurations.removeAll()
         playlistVersions.removeAll()
         endedPlaylists.removeAll()
+        publishedEndSeq = nil
+        poToken = nil
         stateLock.unlock()
     }
 
@@ -117,17 +124,20 @@ final class LocalHLSProxyServer {
         singleMediaURL: URL?,
         primaryAudioPlaylistID: Int,
         headers: [String: String],
+        poToken: String? = nil,
         languageCode: String
     ) {
         stateLock.lock()
         defer { stateLock.unlock() }
 
         upstreamHeaders = headers
+        self.poToken = poToken
         upstreamPlaylists.removeAll()
         segmentHistory.removeAll()
         targetDurations.removeAll()
         playlistVersions.removeAll()
         endedPlaylists.removeAll()
+        publishedEndSeq = nil
         primaryTimelinePlaylistID = primaryAudioPlaylistID
 
         var nextID = 0
@@ -198,6 +208,23 @@ final class LocalHLSProxyServer {
             }
         }
         segmentHistory[playlistID] = existing
+
+        // Advance the shared monotonic delayed edge whenever ANY live playlist refreshes
+        // so video playback NEVER stalls even if the audio translator loop slows down!
+        if !mediaPlaylist.isEnded, !existing.isEmpty {
+            let computedEnd = computeDelayedEndSeq(from: existing, delay: delaySeconds)
+            if let prev = publishedEndSeq {
+                publishedEndSeq = max(prev, computedEnd)
+            } else {
+                publishedEndSeq = computedEnd
+            }
+        }
+    }
+
+    func resetPublishedEdgeForResync() {
+        stateLock.lock()
+        publishedEndSeq = nil
+        stateLock.unlock()
     }
 
     func bufferedDurationSeconds(playlistID: Int) -> Double {
@@ -250,10 +277,10 @@ final class LocalHLSProxyServer {
         return masterPlaylistContent
     }
 
-    private func snapshotUpstream(playlistID: Int) -> (URL?, [String: String]) {
+    private func snapshotUpstream(playlistID: Int) -> (URL?, [String: String], String?) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (upstreamPlaylists[playlistID], upstreamHeaders)
+        return (upstreamPlaylists[playlistID], upstreamHeaders, poToken)
     }
 
     private func routeHTTPRequest(_ requestText: String, on connection: NWConnection) async {
@@ -338,41 +365,79 @@ final class LocalHLSProxyServer {
     }
 
     private func refreshUpstreamPlaylistIfNeeded(playlistID: Int) async {
-        let (upstreamURL, headers) = snapshotUpstream(playlistID: playlistID)
+        let (upstreamURL, headers, token) = snapshotUpstream(playlistID: playlistID)
         guard let upstreamURL else { return }
 
-        var req = URLRequest(url: upstreamURL)
-        for (k, v) in headers {
-            req.setValue(v, forHTTPHeaderField: k)
+        let targetURL: URL
+        if let token, !token.isEmpty,
+           (upstreamURL.host ?? "").lowercased().contains("googlevideo.com"),
+           !upstreamURL.absoluteString.contains("pot=") && !upstreamURL.absoluteString.contains("/pot/") {
+            let encoded = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+            let sep = upstreamURL.absoluteString.contains("?") ? "&" : "?"
+            targetURL = URL(string: "\(upstreamURL.absoluteString)\(sep)pot=\(encoded)") ?? upstreamURL
+        } else {
+            targetURL = upstreamURL
         }
 
-        if let (data, resp) = try? await urlSession.data(for: req),
-           let http = resp as? HTTPURLResponse,
-           (200..<300).contains(http.statusCode),
-           let text = String(data: data, encoding: .utf8) {
-            let parsed = HLSParser.parseMedia(text: text, baseURL: upstreamURL)
-            if !parsed.segments.isEmpty {
-                ingestSegments(playlistID: playlistID, mediaPlaylist: parsed)
+        let attemptHeaderSets: [[String: String]] = [
+            headers,
+            ["User-Agent": "AppleCoreMedia/1.0.0.22B91 (iPhone; U; CPU OS 18_1_1 like Mac OS X; zh_tw)"]
+        ]
+
+        for hdrs in attemptHeaderSets {
+            var req = URLRequest(url: targetURL)
+            for (k, v) in hdrs {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+
+            if let (data, resp) = try? await urlSession.data(for: req),
+               let http = resp as? HTTPURLResponse {
+                if (200..<300).contains(http.statusCode),
+                   let text = String(data: data, encoding: .utf8) {
+                    let parsed = HLSParser.parseMedia(text: text, baseURL: upstreamURL)
+                    if !parsed.segments.isEmpty {
+                        ingestSegments(playlistID: playlistID, mediaPlaylist: parsed)
+                        return
+                    }
+                } else if http.statusCode != 403 {
+                    onProxyLog?("代理刷新畫質軌 #\(playlistID) HTTP \(http.statusCode)")
+                    return
+                }
             }
         }
     }
 
-    private func selectDelayedWindow(from segments: [HLSMediaSegment], delay: Double) -> [HLSMediaSegment] {
+    private func computeDelayedEndSeq(from segments: [HLSMediaSegment], delay: Double) -> Int {
+        guard !segments.isEmpty else { return 0 }
+        var skipped = 0.0
+        var idx = segments.count - 1
+        while idx > 0 && skipped < delay {
+            skipped += segments[idx].duration
+            idx -= 1
+        }
+        return segments[idx].sequence
+    }
+
+    private func selectDelayedWindow(from segments: [HLSMediaSegment], delay: Double, sharedEndSeq: Int?) -> [HLSMediaSegment] {
         guard !segments.isEmpty else { return [] }
 
-        // Walk backwards from the live edge skipping `delay` seconds
-        var skipped = 0.0
-        var endIndex = segments.count - 1
-        while endIndex > 0 && skipped < delay {
-            skipped += segments[endIndex].duration
-            endIndex -= 1
+        let targetEndSeq: Int
+        if let shared = sharedEndSeq {
+            // Clamp shared edge into this playlist's available range
+            let minAvail = segments.first!.sequence
+            let maxAvail = segments.last!.sequence
+            targetEndSeq = min(max(shared, minAvail), maxAvail)
+        } else {
+            targetEndSeq = computeDelayedEndSeq(from: segments, delay: delay)
         }
 
-        // Guarantee at least 3 segments in the HLS sliding window (Apple spec minimum)
-        let windowCount = 5
-        let clampedEnd = max(min(segments.count - 1, endIndex), min(segments.count - 1, 2))
-        let startIndex = max(0, clampedEnd - (windowCount - 1))
-        return Array(segments[startIndex...clampedEnd])
+        // Find index of segment <= targetEndSeq
+        let endIdx = segments.lastIndex(where: { $0.sequence <= targetEndSeq }) ?? (segments.count - 1)
+
+        // Serve a generous 6-segment sliding window ending cleanly at endIdx (NEVER jumping ahead to live edge!)
+        let windowCount = 6
+        let startIdx = max(0, endIdx - (windowCount - 1))
+        return Array(segments[startIdx...endIdx])
     }
 
     private func buildDelayedMediaPlaylist(playlistID: Int) -> String? {
@@ -382,9 +447,13 @@ final class LocalHLSProxyServer {
         let version = max(6, playlistVersions[playlistID] ?? 6)
         let delay = delaySeconds
         let isVOD = endedPlaylists.contains(playlistID)
+        if !isVOD && publishedEndSeq == nil && !history.isEmpty {
+            publishedEndSeq = computeDelayedEndSeq(from: history, delay: delay)
+        }
+        let sharedEnd = publishedEndSeq
         stateLock.unlock()
 
-        let window = isVOD ? history : selectDelayedWindow(from: history, delay: delay)
+        let window = isVOD ? history : selectDelayedWindow(from: history, delay: delay, sharedEndSeq: sharedEnd)
         guard let first = window.first else { return nil }
 
         var lines: [String] = []
@@ -432,9 +501,10 @@ final class LocalHLSProxyServer {
         let targetDur = targetDurations[primaryID] ?? 4
         let delay = delaySeconds
         let isVOD = endedPlaylists.contains(primaryID)
+        let sharedEnd = publishedEndSeq
         stateLock.unlock()
 
-        let window = isVOD ? history : selectDelayedWindow(from: history, delay: delay)
+        let window = isVOD ? history : selectDelayedWindow(from: history, delay: delay, sharedEndSeq: sharedEnd)
         guard let first = window.first else {
             return """
             #EXTM3U

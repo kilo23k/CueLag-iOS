@@ -37,6 +37,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     private var pipelineTask: Task<Void, Never>?
     private var legibleOutput: AVPlayerItemLegibleOutput?
     private var vodTimeObserver: Any?
+    private var hlsWatchdogTask: Task<Void, Never>?
     private var activeSettings: AppSettings?
 
     // Turn tracking for mapping streaming Gemini text back onto the 90kHz PTS timeline
@@ -207,6 +208,9 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         pipelineTask?.cancel()
         pipelineTask = nil
 
+        hlsWatchdogTask?.cancel()
+        hlsWatchdogTask = nil
+
         vodScout?.stop()
         vodScout = nil
 
@@ -271,6 +275,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         guard let source = currentSource else { return }
         if source.kind == .hls {
             guard let baseURL = proxyServer.baseURL else { return }
+            proxyServer.resetPublishedEdgeForResync()
             let masterURL = baseURL.appendingPathComponent("master.m3u8")
             attachAndPlayHLS(localMasterURL: masterURL, initialSeekSeconds: 0)
             log("已重新對齊 HLS 延遲視窗")
@@ -287,6 +292,11 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
     private func runHLSPipeline(source: StreamSource, settings: AppSettings) async {
         do {
+            proxyServer.onProxyLog = { [weak self] msg in
+                Task { @MainActor [weak self] in
+                    self?.log(msg)
+                }
+            }
             let localBaseURL = try await proxyServer.start()
             log("本機延遲代理已啟動：\(localBaseURL.absoluteString)")
 
@@ -324,6 +334,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     singleMediaURL: nil,
                     primaryAudioPlaylistID: audioPlaylistID,
                     headers: source.headers(for: source.masterURL),
+                    poToken: source.poToken,
                     languageCode: settings.targetLanguageCode
                 )
             } else {
@@ -334,6 +345,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     singleMediaURL: source.masterURL,
                     primaryAudioPlaylistID: 0,
                     headers: source.headers(for: source.masterURL),
+                    poToken: source.poToken,
                     languageCode: settings.targetLanguageCode
                 )
                 log("來源為單一 Media Playlist，直接套用時間平移包裝")
@@ -448,16 +460,21 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
                             if !playerStarted {
                                 let currentTarget = activeSettings?.delaySeconds ?? targetDelay
-                                if accumulatedLiveSeconds >= currentTarget || (mediaPlaylist.isEnded && seg == segmentsToProcess.last) {
+                                // Require both enough translated lead AND enough segments in proxy history so the delayed window starts smoothly!
+                                let proxyHistorySec = proxyServer.bufferedDurationSeconds(playlistID: audioPlaylistID)
+                                let minRequiredHistory = mediaPlaylist.isEnded ? 0.0 : (currentTarget + Double(mediaPlaylist.targetDuration) * 2.0)
+                                let readyToPlay = (accumulatedLiveSeconds >= currentTarget && proxyHistorySec >= minRequiredHistory)
+                                    || (mediaPlaylist.isEnded && seg == segmentsToProcess.last)
+                                if readyToPlay {
                                     playerStarted = true
                                     state = .playing
                                     attachAndPlayHLS(
                                         localMasterURL: localMasterURL,
                                         initialSeekSeconds: mediaPlaylist.isEnded ? source.initialSeekSeconds : 0
                                     )
-                                    log("延遲緩衝完成（\(String(format: "%.1f", accumulatedLiveSeconds))s），開始同步播放！")
+                                    log("延遲緩衝完成（超前 \(String(format: "%.1f", accumulatedLiveSeconds))s，清單深度 \(String(format: "%.1f", proxyHistorySec))s），開始同步播放！")
                                 } else {
-                                    state = .buffering(elapsed: accumulatedLiveSeconds, target: currentTarget)
+                                    state = .buffering(elapsed: min(accumulatedLiveSeconds, currentTarget), target: currentTarget)
                                 }
                             }
                         } catch {
@@ -830,6 +847,37 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             if let group = (try? await item.asset.loadMediaSelectionGroup(for: .legible)) ?? nil,
                let cueLagOption = group.options.first(where: { $0.displayName.contains("CueLag") }) ?? group.options.first {
                 item.select(cueLagOption, in: group)
+            }
+        }
+
+        // Start a gentle live HLS playback stall watchdog so AVPlayer auto-recovers if a segment hiccups
+        hlsWatchdogTask?.cancel()
+        hlsWatchdogTask = Task { [weak self] in
+            var stalledTicks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, self.state == .playing, let p = self.player, let current = p.currentItem else { continue }
+
+                if let err = current.error ?? p.error {
+                    self.log("AVPlayer 發生錯誤：\(err.localizedDescription)，自動重建連線…")
+                    self.resyncPlayerToCurrentDelay()
+                    return
+                }
+
+                if p.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                    stalledTicks += 1
+                    if stalledTicks == 3 {
+                        let reason = p.reasonForWaitingToPlay?.rawValue ?? "buffering"
+                        self.log("直播播放緩衝等待中（\(reason)），嘗試自動續播…")
+                        p.play()
+                    } else if stalledTicks >= 6 {
+                        self.log("直播停滯超過 12 秒，自動重新對齊延遲視窗…")
+                        self.resyncPlayerToCurrentDelay()
+                        return
+                    }
+                } else {
+                    stalledTicks = 0
+                }
             }
         }
     }
