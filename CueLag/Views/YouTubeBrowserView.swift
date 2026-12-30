@@ -44,7 +44,6 @@ struct YouTubeBrowserView: View {
                     }
 
                     YouTubeWebViewRepresentable(controller: webController)
-                        .ignoresSafeArea(edges: .bottom)
                 }
 
                 if shouldShowFloatingPill {
@@ -58,6 +57,7 @@ struct YouTubeBrowserView: View {
                         .padding(.bottom, 14)
                 }
             }
+            .background(Color(.systemBackground).ignoresSafeArea())
             .animation(
                 reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.84),
                 value: shouldShowFloatingPill
