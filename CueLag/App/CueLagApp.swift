@@ -15,7 +15,6 @@ struct CueLagApp: App {
             RootTabView()
                 .environmentObject(settings)
                 .environmentObject(coordinator)
-                .preferredColorScheme(.dark)
         }
     }
 

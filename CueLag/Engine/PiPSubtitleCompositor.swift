@@ -111,8 +111,9 @@ final class PiPSubtitleCompositor {
             let cgCtx = ctx.cgContext
             cgCtx.clear(CGRect(origin: .zero, size: canvasSize))
 
-            // Scale font cleanly to video height (readable even inside compact iOS PiP!)
-            let fontSize = max(20.0, min(52.0, canvasSize.height * 0.062))
+            // Scale font cleanly to shorter video dimension so both 16:9 landscape and 9:16 vertical videos stay crisp!
+            let shortSide = min(canvasSize.width, canvasSize.height)
+            let fontSize = max(18.0, min(48.0, shortSide * 0.06))
             let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
 
             let paragraph = NSMutableParagraphStyle()
@@ -165,6 +166,9 @@ final class PiPSubtitleCompositor {
             attributed.draw(in: drawRect)
         }
 
+        if let cgImage = uiImage.cgImage {
+            return CIImage(cgImage: cgImage)
+        }
         return CIImage(image: uiImage)
     }
 }

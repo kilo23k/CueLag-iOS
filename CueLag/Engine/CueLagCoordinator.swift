@@ -38,7 +38,15 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     private var legibleOutput: AVPlayerItemLegibleOutput?
     private var vodTimeObserver: Any?
     private var hlsWatchdogTask: Task<Void, Never>?
+    private var pendingFlushTask: Task<Void, Never>?
+    private var interruptionObserver: NSObjectProtocol?
     private var activeSettings: AppSettings?
+
+    private let logDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 
     // Turn tracking for mapping streaming Gemini text back onto the 90kHz PTS timeline
     private var currentAudioCursorPTS90k: UInt64 = 0
@@ -57,13 +65,37 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     private var lastFallbackVideoID: String?
 
     func log(_ message: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let line = "[\(formatter.string(from: Date()))] \(message)"
+        let line = "[\(logDateFormatter.string(from: Date()))] \(message)"
         diagnosticLogs.append(line)
         if diagnosticLogs.count > 150 {
             diagnosticLogs.removeFirst(diagnosticLogs.count - 150)
         }
+    }
+
+    func clearDiagnosticLogs() {
+        diagnosticLogs.removeAll()
+    }
+
+    /// Live-upgrades generic titles ("YouTube 影片") once the browser DOM finishes loading the real video title.
+    func updateCurrentTitleIfGeneric(_ title: String, forVideoID videoID: String) {
+        guard let src = currentSource,
+              let pageStr = src.pageURL?.absoluteString,
+              StreamSource.extractYouTubeVideoID(from: pageStr) == videoID else { return }
+        let generic = ["YouTube 影片", "YouTube 直播", "YouTube", "自訂 HLS 串流", "自訂影片串流"]
+        guard generic.contains(src.title), !title.isEmpty, !generic.contains(title) else { return }
+        currentSource = StreamSource(
+            masterURL: src.masterURL,
+            pageURL: src.pageURL,
+            title: title,
+            kind: src.kind,
+            isLive: src.isLive,
+            initialSeekSeconds: src.initialSeekSeconds,
+            poToken: src.poToken,
+            cookiesHeader: src.cookiesHeader,
+            userAgent: src.userAgent,
+            referer: src.referer,
+            detectedAt: src.detectedAt
+        )
     }
 
     func startFromURLInput(
@@ -193,6 +225,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         let hasPotInURL = source.masterURL.absoluteString.contains("pot=") || source.masterURL.absoluteString.contains("/pot/")
         log("來源 URL：\(source.masterURL.absoluteString.prefix(95))... (urlPot=\(hasPotInURL), capturedPot=\(source.poToken != nil))")
 
+        installAudioInterruptionObserver()
+
         pipelineTask = Task { [weak self] in
             guard let self else { return }
             switch source.kind {
@@ -210,6 +244,14 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
         hlsWatchdogTask?.cancel()
         hlsWatchdogTask = nil
+
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+
+        if let obs = interruptionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            interruptionObserver = nil
+        }
 
         vodScout?.stop()
         vodScout = nil
@@ -248,6 +290,18 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
     func updateSubtitleOffset(_ newOffset: Double) {
         subtitleStore.setSubtitleOffset(newOffset)
+        if currentSource?.kind == .directMedia, let sec = player?.currentTime().seconds, sec.isFinite && sec >= 0 {
+            let pts90k = UInt64((sec * 90000.0).rounded())
+            if let cue = subtitleStore.activeCue(atPTS90k: pts90k) {
+                activeTranslatedText = cue.translatedText
+                activeOriginalText = cue.originalText
+                activeCueID = cue.id
+            } else {
+                activeTranslatedText = ""
+                activeOriginalText = ""
+                activeCueID = nil
+            }
+        }
     }
 
     func setPiPOrFullscreenActive(_ active: Bool) {
@@ -257,18 +311,67 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     /// Jumps playback directly to a tapped transcript cue (supported on non-live VODs).
     func seekToCue(_ cue: SubtitleCue) {
         guard let source = currentSource, !source.isLive, let viewer = player else { return }
-        let targetSec = max(0, Double(cue.startPTS90k) / 90000.0)
+        let targetSec: Double
+        if source.kind == .directMedia {
+            targetSec = max(0, Double(cue.startPTS90k) / 90000.0)
+        } else {
+            targetSec = max(0, source.initialSeekSeconds + cue.elapsedSeconds)
+        }
         let cm = CMTime(seconds: targetSec, preferredTimescale: 600)
         viewer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         activeTranslatedText = cue.translatedText
         activeOriginalText = cue.originalText
         activeCueID = cue.id
         if let scout = vodScout {
+            clearPendingTranscriptBuffers()
             let lead = activeSettings?.delaySeconds ?? 10.0
             scout.seek(toSeconds: targetSec + min(lead, 4.0))
             scout.resume()
         }
         log("已點擊逐字稿跳轉至 \(cue.formattedElapsed)")
+    }
+
+    private func clearPendingTranscriptBuffers() {
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
+        pendingInputText = ""
+        pendingOutputText = ""
+        activeTurnStartPTS90k = nil
+        livePreviewText = ""
+    }
+
+    private func installAudioInterruptionObserver() {
+        if let existing = interruptionObserver {
+            NotificationCenter.default.removeObserver(existing)
+        }
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let userInfo = notification.userInfo,
+                  let rawType = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
+            let rawOptions = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let shouldResume = AVAudioSession.InterruptionOptions(rawValue: rawOptions).contains(.shouldResume)
+            Task { @MainActor [weak self] in
+                guard let self, self.state == .playing else { return }
+                switch type {
+                case .began:
+                    self.vodScout?.pause()
+                    self.log("偵測到系統音訊中斷，暫停超前音訊軌")
+                case .ended:
+                    try? AVAudioSession.sharedInstance().setActive(true)
+                    if shouldResume {
+                        self.player?.play()
+                        self.vodScout?.resume()
+                        self.log("系統音訊中斷結束，已自動恢復播放與翻譯")
+                    }
+                @unknown default:
+                    break
+                }
+            }
+        }
     }
 
     func resyncPlayerToCurrentDelay() {
@@ -374,6 +477,9 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     }
 
                     proxyServer.ingestSegments(playlistID: audioPlaylistID, mediaPlaylist: mediaPlaylist)
+                    if !playerStarted && !mediaPlaylist.isEnded {
+                        await proxyServer.prefetchVideoPlaylists(excluding: audioPlaylistID)
+                    }
 
                     let segmentsToProcess: [HLSMediaSegment]
                     if processedSequences.isEmpty {
@@ -536,10 +642,10 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             let targetDelay = settings.delaySeconds
             state = .buffering(elapsed: 0, target: targetDelay)
 
-            // Seed SubtitleStore anchor at startSec so elapsed timestamps align cleanly
+            // Seed SubtitleStore anchor at 0 so elapsed timestamps ALWAYS match the video's true playback clock (even with &t=1285s!)
             _ = subtitleStore.registerSegmentTiming(
                 sequence: 0,
-                startPTS90k: UInt64((startSec * 90000.0).rounded()),
+                startPTS90k: 0,
                 duration: 1.0
             )
 
@@ -615,6 +721,11 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
         vodTimeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
             guard let self else { return }
+            if let itemErr = newPlayer.currentItem?.error ?? newPlayer.error {
+                self.log("一般影片播放錯誤：\(itemErr.localizedDescription)")
+                self.state = .error("影片串流播放中斷：\(itemErr.localizedDescription)")
+                return
+            }
             let sec = cmTime.seconds
             guard sec.isFinite && sec >= 0 else { return }
 
@@ -643,7 +754,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 }
             } else {
                 if actualLead < -2.0 || actualLead > targetDelay + 12.0 {
-                    // User scrubbed far backward/forward -> jump Scout ahead of new playback position
+                    // User scrubbed far backward/forward -> clear stale fragments and jump Scout ahead
+                    self.clearPendingTranscriptBuffers()
                     scout.seek(toSeconds: sec + 1.0)
                     scout.resume()
                     self.log("偵測到手動拉進度條至 \(Int(sec))s，超前翻譯已跟隨跳轉")
@@ -731,6 +843,9 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 pendingInputText = ""
             }
 
+            // Flush any trailing unpunctuated tail after a natural 2.2s pause so the final line never hangs
+            schedulePendingFlushIfNeeded()
+
         case .turnComplete:
             commitPendingCue()
 
@@ -796,7 +911,25 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         }
     }
 
+    private func schedulePendingFlushIfNeeded() {
+        pendingFlushTask?.cancel()
+        let remaining = pendingOutputText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remaining.isEmpty else {
+            pendingFlushTask = nil
+            return
+        }
+        pendingFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if !self.pendingOutputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.commitPendingCue()
+            }
+        }
+    }
+
     private func commitPendingCue() {
+        pendingFlushTask?.cancel()
+        pendingFlushTask = nil
         let translated = pendingOutputText.trimmingCharacters(in: .whitespacesAndNewlines)
         let original = pendingInputText.trimmingCharacters(in: .whitespacesAndNewlines)
 

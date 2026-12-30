@@ -144,7 +144,7 @@ enum HLSParser {
                     currentInitMap = resolved
                 }
             } else if line.hasPrefix("#EXT-X-KEY:") {
-                currentKeyLine = line
+                currentKeyLine = resolveKeyLineURI(line, baseURL: baseURL)
             } else if line.hasPrefix("#EXT-X-PROGRAM-DATE-TIME:") {
                 pendingPDT = String(line.dropFirst("#EXT-X-PROGRAM-DATE-TIME:".count))
             } else if line == "#EXT-X-DISCONTINUITY" {
@@ -185,6 +185,20 @@ enum HLSParser {
             isEnded: isEnded,
             segments: segments
         )
+    }
+
+    private static func resolveKeyLineURI(_ line: String, baseURL: URL) -> String {
+        let attrs = parseAttributes(String(line.dropFirst("#EXT-X-KEY:".count)))
+        guard let uriStr = attrs["URI"],
+              !uriStr.lowercased().hasPrefix("http://"),
+              !uriStr.lowercased().hasPrefix("https://"),
+              let resolved = URL(string: uriStr, relativeTo: baseURL)?.absoluteURL else {
+            return line
+        }
+        let pattern = #"URI="[^"]*""#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
+        let range = NSRange(line.startIndex..., in: line)
+        return regex.stringByReplacingMatches(in: line, range: range, withTemplate: "URI=\"\(resolved.absoluteString)\"")
     }
 
     static func parseAttributes(_ raw: String) -> [String: String] {

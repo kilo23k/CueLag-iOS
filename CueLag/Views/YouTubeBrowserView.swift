@@ -5,6 +5,8 @@ import WebKit
 struct YouTubeBrowserView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var coordinator: CueLagCoordinator
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var onOpenSettings: () -> Void
 
     @StateObject private var webController = YouTubeWebController()
@@ -23,18 +25,35 @@ struct YouTubeBrowserView: View {
                 VStack(spacing: 0) {
                     compactTopBar
 
+                    if webController.isLoading && webController.estimatedProgress < 1.0 {
+                        ProgressView(value: min(1.0, max(0.08, webController.estimatedProgress)))
+                            .progressViewStyle(.linear)
+                            .tint(.accentColor)
+                            .frame(height: 2)
+                            .accessibilityLabel("頁面載入進度")
+                    } else {
+                        Divider()
+                    }
+
                     YouTubeWebViewRepresentable(controller: webController)
                         .ignoresSafeArea(edges: .bottom)
                 }
 
                 if shouldShowFloatingPill {
                     floatingCapsulePill
-                        .transition(.scale(scale: 0.85, anchor: .bottomTrailing).combined(with: .opacity))
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .scale(scale: 0.88, anchor: .bottomTrailing).combined(with: .opacity)
+                        )
                         .padding(.trailing, 14)
-                        .padding(.bottom, 16)
+                        .padding(.bottom, 14)
                 }
             }
-            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: shouldShowFloatingPill)
+            .animation(
+                reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.32, dampingFraction: 0.84),
+                value: shouldShowFloatingPill
+            )
             .navigationBarHidden(true)
             .onChange(of: webController.detectedSource) { newSource in
                 if let source = newSource,
@@ -46,36 +65,45 @@ struct YouTubeBrowserView: View {
                     launchDirectSource(source)
                 }
             }
+            .onChange(of: webController.detectedWatchTitle) { newTitle in
+                if let vid = webController.detectedWatchVideoID {
+                    coordinator.updateCurrentTitleIfGeneric(newTitle, forVideoID: vid)
+                }
+            }
             .sheet(isPresented: $showingManualURLSheet) {
                 manualURLSheet
             }
         }
     }
 
-    // MARK: - Minimalist Single Top Bar
+    // MARK: - Minimalist Single Top Bar (44pt Accessible Targets)
 
     private var compactTopBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             Button {
+                CueLagHaptics.impact(.light)
                 webController.goBack()
             } label: {
                 Image(systemName: "chevron.left")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 28, height: 28)
+                    .font(.body.weight(.semibold))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .disabled(!webController.canGoBack)
+            .accessibilityLabel("上一頁")
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.caption2)
+                    .font(.footnote)
                     .foregroundColor(.secondary)
+                    .accessibilityHidden(true)
 
                 TextField("貼上 YouTube 網址或搜尋", text: $addressInput)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
                     .keyboardType(.URL)
                     .submitLabel(.go)
-                    .font(.footnote)
+                    .font(.subheadline)
                     .onSubmit {
                         navigateToInput(addressInput)
                     }
@@ -85,24 +113,32 @@ struct YouTubeBrowserView: View {
                         addressInput = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.caption2)
+                            .font(.subheadline)
                             .foregroundColor(.secondary)
+                            .frame(minWidth: 30, minHeight: 34)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel("清除網址")
                 } else {
                     Button {
                         if let clip = UIPasteboard.general.string, !clip.isEmpty {
+                            CueLagHaptics.impact(.light)
                             addressInput = clip
                             navigateToInput(clip)
                         }
                     } label: {
                         Image(systemName: "doc.on.clipboard")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundColor(.accentColor)
+                            .frame(minWidth: 30, minHeight: 34)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel("貼上剪貼簿網址並前往")
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .frame(minHeight: 38)
             .background(Color(.secondarySystemBackground))
             .clipShape(Capsule())
 
@@ -139,6 +175,7 @@ struct YouTubeBrowserView: View {
                 Divider()
 
                 Button {
+                    CueLagHaptics.selection()
                     webController.forceRescan()
                 } label: {
                     Label("重新掃描串流", systemImage: "antenna.radiowaves.left.and.right")
@@ -147,17 +184,19 @@ struct YouTubeBrowserView: View {
                 Button {
                     webController.reload()
                 } label: {
-                    Label(webController.isLoading ? "停止載入" : "重新整理頁面", systemImage: "arrow.clockwise")
+                    Label(webController.isLoading ? "停止載入" : "重新整理頁面", systemImage: webController.isLoading ? "xmark" : "arrow.clockwise")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)
                     .foregroundColor(.primary)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("更多瀏覽器選項")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
         .background(Color(.systemBackground))
         .onChange(of: webController.currentURLString) { updated in
             if !updated.isEmpty {
@@ -166,85 +205,119 @@ struct YouTubeBrowserView: View {
         }
     }
 
-    // MARK: - Compact Floating Capsule Pill (Zero Obstruction)
+    // MARK: - Translucent Floating Capsule Pill (Functional Layer Only, Single Prominent CTA)
 
     private var floatingCapsulePill: some View {
         let source = webController.detectedSource
         let isLive = source?.isLive ?? false
-        let badgeColor: Color = source == nil ? .accentColor : (isLive ? .red : .accentColor)
-        let labelText: String = {
+        let ctaTitle: String = {
             if !settings.hasValidAPIKey {
                 return "先填 API Key"
-            }
-            if let src = source {
-                return src.isLive ? "LIVE · CueLag \(Int(settings.delaySeconds))s" : "CueLag \(Int(settings.delaySeconds))s"
             }
             return "CueLag \(Int(settings.delaySeconds))s"
         }()
 
-        return HStack(spacing: 0) {
+        return HStack(spacing: 4) {
             Button {
                 if !settings.hasValidAPIKey {
+                    CueLagHaptics.notification(.warning)
                     onOpenSettings()
                 } else if let src = source {
+                    CueLagHaptics.impact(.medium)
                     launchDirectSource(src)
                 } else if let vid = webController.detectedWatchVideoID {
+                    CueLagHaptics.impact(.medium)
                     launchByVideoID(vid, title: webController.detectedWatchTitle)
                 }
             } label: {
                 HStack(spacing: 7) {
-                    Circle()
-                        .fill(badgeColor)
-                        .frame(width: 8, height: 8)
+                    Image(systemName: isLive ? "dot.radiowaves.left.and.right" : "captions.bubble.fill")
+                        .font(.subheadline.weight(.semibold))
 
-                    Image(systemName: "captions.bubble.fill")
-                        .font(.caption.weight(.bold))
-
-                    Text(labelText)
-                        .font(.footnote.weight(.bold))
+                    Text(ctaTitle)
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
+
+                    if isLive && settings.hasValidAPIKey {
+                        Text("LIVE")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.22))
+                            .clipShape(Capsule())
+                    }
                 }
                 .foregroundColor(.white)
-                .padding(.leading, 13)
-                .padding(.trailing, 8)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .background(
+                    Capsule()
+                        .fill(settings.hasValidAPIKey ? Color.accentColor : Color.orange)
+                )
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel(settings.hasValidAPIKey ? "開啟 CueLag 延遲字幕，延遲 \(Int(settings.delaySeconds)) 秒" : "前往設定填寫 Gemini API Key")
 
             Button {
+                CueLagHaptics.impact(.light)
                 webController.dismissPillForCurrentVideo()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .foregroundColor(.white.opacity(0.65))
-                    .padding(.leading, 4)
-                    .padding(.trailing, 11)
-                    .padding(.vertical, 10)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 40, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("隱藏此影片的 CueLag 提示")
+        }
+        .padding(4)
+        .background {
+            if reduceTransparency {
+                Capsule()
+                    .fill(Color(.secondarySystemBackground))
+            } else {
+                Capsule()
+                    .fill(.regularMaterial)
             }
         }
-        .background(
+        .overlay(
             Capsule()
-                .fill(Color(red: 0.11, green: 0.12, blue: 0.19).opacity(0.94))
-                .overlay(
-                    Capsule()
-                        .stroke(badgeColor.opacity(0.7), lineWidth: 1.2)
-                )
-                .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                .stroke(Color(.separator).opacity(0.45), lineWidth: 0.5)
         )
+        .shadow(color: Color.black.opacity(0.22), radius: 12, y: 5)
     }
 
     private var manualURLSheet: some View {
         NavigationStack {
             Form {
-                Section("貼上 YouTube 影片／直播網址，或 .m3u8 / .mp4 串流") {
-                    TextField("https://youtu.be/... 或 https://.../index.m3u8", text: $manualURLInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .keyboardType(.URL)
-                }
                 Section {
-                    Button("直接啟動 CueLag") {
+                    HStack {
+                        TextField("https://youtu.be/... 或 https://.../index.m3u8", text: $manualURLInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled(true)
+                            .keyboardType(.URL)
+                        if manualURLInput.isEmpty {
+                            Button {
+                                if let clip = UIPasteboard.general.string {
+                                    CueLagHaptics.impact(.light)
+                                    manualURLInput = clip
+                                }
+                            } label: {
+                                Text("貼上")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                        }
+                    }
+                } header: {
+                    Text("貼上 YouTube 影片／直播網址，或 .m3u8 / .mp4 串流")
+                }
+
+                Section {
+                    Button {
                         let raw = manualURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         showingManualURLSheet = false
+                        CueLagHaptics.impact(.medium)
                         Task {
                             let cookies = await webController.currentCookieHeader(forHost: "youtube.com")
                             webController.pauseAndMuteAllVideos()
@@ -256,11 +329,19 @@ struct YouTubeBrowserView: View {
                                 settings: settings
                             )
                         }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("直接啟動 CueLag", systemImage: "captions.bubble.fill")
+                                .font(.body.weight(.semibold))
+                            Spacer()
+                        }
                     }
                     .disabled(manualURLInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .navigationTitle("貼上網址直開")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { showingManualURLSheet = false }
@@ -268,6 +349,7 @@ struct YouTubeBrowserView: View {
             }
         }
         .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
     }
 
     private func navigateToInput(_ raw: String) {
@@ -331,6 +413,20 @@ struct YouTubeBrowserView: View {
     }
 }
 
+// MARK: - Weak WKScriptMessageHandler Proxy (Prevents WKUserContentController Retain Cycle)
+
+private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+
+    init(target: WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 // MARK: - WKWebView Controller & Watch-Page-Only Live+VOD Sniffer
 
 @MainActor
@@ -341,6 +437,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     @Published var currentURLString: String = "https://m.youtube.com/live"
     @Published var canGoBack: Bool = false
     @Published var isLoading: Bool = false
+    @Published var estimatedProgress: Double = 0.0
     @Published var detectedSource: StreamSource?
     @Published var detectedWatchVideoID: String?
     @Published var detectedWatchTitle: String = "YouTube 影片"
@@ -351,7 +448,18 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         detectedWatchVideoID != nil
     }
 
-    weak var webView: WKWebView?
+    weak var webView: WKWebView? {
+        didSet {
+            progressObservation?.invalidate()
+            progressObservation = webView?.observe(\.estimatedProgress, options: [.new]) { [weak self] view, _ in
+                let prog = view.estimatedProgress
+                Task { @MainActor [weak self] in
+                    self?.estimatedProgress = prog
+                }
+            }
+        }
+    }
+    private var progressObservation: NSKeyValueObservation?
     private var lastDetectedURLString: String?
     private var lastPageVideoID: String?
 
@@ -420,11 +528,17 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
+        estimatedProgress = 1.0
         updateNavigationState(webView)
         forceRescan()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        isLoading = false
+        updateNavigationState(webView)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         isLoading = false
         updateNavigationState(webView)
     }
@@ -457,7 +571,6 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             detectedWatchVideoID = vid
             if let goodTitle = cleanVideoTitle(pageTitle) {
                 detectedWatchTitle = goodTitle
-                // Also upgrade detectedSource's title if it previously defaulted to generic text
                 if let src = detectedSource,
                    (src.title == "YouTube 影片" || src.title == "YouTube 直播" || src.title == "YouTube") {
                     detectedSource = StreamSource(
@@ -475,7 +588,6 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                 }
             }
         } else {
-            // Not a watch/live/shorts page (e.g. homepage feed, search, channel) -> strictly clear!
             if lastPageVideoID != nil || detectedSource != nil {
                 resetWatchState()
             }
@@ -523,7 +635,6 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
         if eventType == "media", let urlString = dict["url"] as? String {
             let pageURLString = dict["pageUrl"] as? String ?? webView?.url?.absoluteString ?? ""
-            // STRICT GUARD: Never capture inline homepage muted preview videos!
             guard StreamSource.extractYouTubeVideoID(from: pageURLString) != nil else {
                 return
             }
@@ -554,7 +665,6 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         pageURLString: String,
         currentVideoSec: Double
     ) async {
-        // Double-check we are still on a real watch page
         guard isOnWatchPage, let mediaURL = URL(string: urlString) else { return }
 
         let incomingHasPot = urlString.contains("pot=") || urlString.contains("/pot/")
@@ -649,6 +759,10 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                 if (h2 && h2.innerText && h2.innerText.trim().length > 0) {
                     return h2.innerText.trim();
                 }
+                var og = document.querySelector('meta[property="og:title"], meta[name="title"]');
+                if (og && og.content && og.content.trim().length > 0) {
+                    return og.content.trim();
+                }
             } catch (e) {}
             return document.title || '';
         }
@@ -665,7 +779,6 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
         function reportMedia(url, kind, isLive, title, currentTime) {
             if (!url || typeof url !== 'string' || url.indexOf('blob:') === 0) return;
-            // Strict watch-page guard: never report homepage feed previews!
             if (!currentVideoID()) return;
             post({
                 type: 'media',
@@ -866,15 +979,15 @@ struct YouTubeWebViewRepresentable: UIViewRepresentable {
             forMainFrameOnly: false
         )
         userContent.addUserScript(script)
-        userContent.add(controller, name: "cueLagSniffer")
+        userContent.add(WeakScriptMessageProxy(target: controller), name: "cueLagSniffer")
         config.userContentController = userContent
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = YouTubeWebController.mobileSafariUserAgent
         webView.navigationDelegate = controller
         webView.allowsBackForwardNavigationGestures = true
-        webView.backgroundColor = .black
-        webView.scrollView.backgroundColor = .black
+        webView.backgroundColor = .systemBackground
+        webView.scrollView.backgroundColor = .systemBackground
 
         controller.webView = webView
         if let initialURL = URL(string: controller.currentURLString) {

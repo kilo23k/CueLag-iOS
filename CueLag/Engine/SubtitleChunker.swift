@@ -145,7 +145,7 @@ enum SubtitleChunker {
             let wrapped = hardWrap(trimmed, maxUnits: maxUnits)
             if wrapped.count >= 2 {
                 let head = wrapped[0]
-                let tail = wrapped.dropFirst().joined(separator: " ")
+                let tail = joinPreservingLanguageSpacing(Array(wrapped.dropFirst()))
                 return (head, tail)
             }
         }
@@ -215,23 +215,56 @@ enum SubtitleChunker {
     }
 
     private static func hardWrap(_ text: String, maxUnits: Int) -> [String] {
+        let chars = Array(text)
         var lines: [String] = []
-        var buf = ""
+        var buf: [Character] = []
         var units = 0.0
-        for ch in text {
+
+        for ch in chars {
             let w = ch.isASCII ? 0.5 : 1.0
             if units + w > Double(maxUnits) && !buf.isEmpty {
-                lines.append(buf.trimmingCharacters(in: .whitespacesAndNewlines))
-                buf = ""
-                units = 0
+                // Avoid chopping ASCII/English words in half when a nearby space exists
+                if ch.isASCII && (ch.isLetter || ch.isNumber),
+                   let lastChar = buf.last, lastChar.isASCII && (lastChar.isLetter || lastChar.isNumber),
+                   let spaceIdx = buf.lastIndex(of: " "),
+                   buf.count - spaceIdx <= 12, spaceIdx > 2 {
+                    let head = String(buf[..<spaceIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let carry = Array(buf[(spaceIdx + 1)...])
+                    if !head.isEmpty {
+                        lines.append(head)
+                    }
+                    buf = carry
+                    units = carry.reduce(0.0) { $0 + ($1.isASCII ? 0.5 : 1.0) }
+                } else {
+                    let line = String(buf).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !line.isEmpty {
+                        lines.append(line)
+                    }
+                    buf.removeAll(keepingCapacity: true)
+                    units = 0
+                }
             }
             buf.append(ch)
             units += w
         }
-        let rem = buf.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rem = String(buf).trimmingCharacters(in: .whitespacesAndNewlines)
         if !rem.isEmpty {
             lines.append(rem)
         }
         return lines
+    }
+
+    private static func joinPreservingLanguageSpacing(_ parts: [String]) -> String {
+        var result = ""
+        for part in parts {
+            guard !part.isEmpty else { continue }
+            if let last = result.last, let first = part.first,
+               last.isASCII && first.isASCII && !last.isWhitespace && !first.isWhitespace {
+                result += " " + part
+            } else {
+                result += part
+            }
+        }
+        return result
     }
 }

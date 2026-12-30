@@ -3,89 +3,131 @@ import AVKit
 import SwiftUI
 import UIKit
 
+/// Immersive theater playback screen — permanently Dark Mode per Apple HIG (`dark-mode.md › Best practices`)
+/// so chrome recedes and the video + synchronized cinema subtitles stay completely in focus.
 struct CueLagPlayerView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var coordinator: CueLagCoordinator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @ScaledMetric(relativeTo: .body) private var dynamicTypeBaseline: CGFloat = 17.0
 
     @State private var showTranscriptPanel: Bool = true
     @State private var showDelayControls: Bool = false
+    @State private var autoScrollEnabled: Bool = true
+
+    private var scaledSubtitleSize: CGFloat {
+        let scaleFactor = max(0.85, min(1.8, dynamicTypeBaseline / 17.0))
+        return CGFloat(settings.subtitleFontSize) * scaleFactor
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             topStatusBar
             videoStage
             bilingualSubtitlePanel
+            Divider()
+                .overlay(Color(.separator).opacity(0.45))
             controlBar
 
             if showDelayControls {
                 delayTuningPanel
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
 
             if showTranscriptPanel {
+                Divider()
+                    .overlay(Color(.separator).opacity(0.35))
                 liveTranscriptList
             } else {
                 Spacer(minLength: 0)
             }
         }
-        .background(Color.black.ignoresSafeArea())
-        .animation(.easeInOut(duration: 0.2), value: showDelayControls)
+        .background(Color(.systemBackground).ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .animation(reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.22), value: showDelayControls)
     }
 
-    // MARK: - Top Bar
+    // MARK: - Top Status Bar (44pt Accessible Targets + Non-Color-Only Status Semantics)
 
     private var topStatusBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
+                CueLagHaptics.impact(.rigid)
                 coordinator.stopSession(dismissPlayer: true)
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Image(systemName: "xmark.circle.fill")
+                        .font(.body)
                     Text("結束")
+                        .font(.subheadline.weight(.semibold))
                 }
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(.white.opacity(0.9))
+                .foregroundColor(.primary)
+                .padding(.horizontal, 6)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("結束播放與翻譯")
 
-            Spacer()
+            Spacer(minLength: 4)
 
-            VStack(spacing: 2) {
-                Text(coordinator.currentSource?.title ?? "CueLag 延遲字幕")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-
-                HStack(spacing: 8) {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(coordinator.geminiConnected ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
-                        Text(coordinator.geminiConnected ? "Gemini 翻譯中" : "連線中")
+            VStack(spacing: 3) {
+                HStack(spacing: 5) {
+                    if coordinator.currentSource?.isLive == true {
+                        Text("LIVE")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.red.opacity(0.22))
+                            .foregroundColor(.red)
+                            .clipShape(Capsule())
                     }
-                    Text("•")
-                    Text("延遲 \(Int(settings.delaySeconds))s")
-                    Text("•")
-                    Text("已譯 \(coordinator.cues.count) 句")
+                    Text(coordinator.currentSource?.title ?? "CueLag 延遲字幕")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
                 }
-                .font(.caption2)
-                .foregroundColor(.white.opacity(0.72))
+
+                HStack(spacing: 6) {
+                    HStack(spacing: 4) {
+                        Image(systemName: coordinator.geminiConnected ? "waveform" : "antenna.radiowaves.left.and.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundColor(coordinator.geminiConnected ? .green : .orange)
+                        Text(coordinator.geminiConnected ? "翻譯中" : "連線中")
+                    }
+                    Text("·")
+                        .accessibilityHidden(true)
+                    Text("延遲 \(Int(settings.delaySeconds))s")
+                    Text("·")
+                        .accessibilityHidden(true)
+                    Text("\(coordinator.cues.count) 句")
+                }
+                .font(.caption2.monospacedDigit())
+                .foregroundColor(.secondary)
+                .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button {
-                // Keep playing (PiP / background) while returning to browser/tabs
+                CueLagHaptics.impact(.light)
                 coordinator.isShowingPlayer = false
             } label: {
                 Image(systemName: "chevron.down.circle.fill")
                     .font(.title3)
-                    .foregroundColor(.white.opacity(0.85))
+                    .foregroundColor(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("縮小播放器")
+            .accessibilityHint("返回瀏覽器或分頁，同時保留播放與字幕")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(white: 0.08))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(Color(.secondarySystemBackground))
     }
 
     // MARK: - Video Stage
@@ -98,7 +140,7 @@ struct CueLagPlayerView: View {
                 }
             } else {
                 Rectangle()
-                    .fill(Color(red: 0.07, green: 0.08, blue: 0.13))
+                    .fill(Color.black)
             }
 
             switch coordinator.state {
@@ -106,12 +148,13 @@ struct CueLagPlayerView: View {
                 VStack(spacing: 12) {
                     ProgressView()
                         .tint(.accentColor)
-                        .scaleEffect(1.2)
+                        .scaleEffect(1.15)
                     Text(msg)
                         .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.9))
+                        .foregroundColor(.primary)
+                        .multilineTextAlignment(.center)
                 }
-                .padding()
+                .padding(20)
 
             case .buffering(let elapsed, let target):
                 VStack(spacing: 12) {
@@ -119,24 +162,30 @@ struct CueLagPlayerView: View {
                         .tint(.accentColor)
                         .frame(maxWidth: 240)
 
-                    Text("正在建立 CueLag 延遲緩衝  \(String(format: "%.1f", min(elapsed, target))) / \(Int(target)) 秒")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white)
+                    Text("建立延遲緩衝  \(String(format: "%.1f", min(elapsed, target))) / \(Int(target)) 秒")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundColor(.primary)
 
-                    Text("Gemini 已在超前軌即時翻譯，緩衝滿立即同步開播")
+                    Text("超前音訊軌已送往 Gemini 即時翻譯，緩衝完成立即同步播放")
                         .font(.caption)
-                        .foregroundColor(.white.opacity(0.7))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
 
                     if !coordinator.livePreviewText.isEmpty {
-                        Text("超前譯文：\(coordinator.livePreviewText)")
-                            .font(.caption)
-                            .foregroundColor(.accentColor)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform")
+                                .font(.caption2)
+                                .foregroundColor(.accentColor)
+                            Text(coordinator.livePreviewText)
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color(.tertiarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                 }
                 .padding(18)
@@ -148,10 +197,11 @@ struct CueLagPlayerView: View {
                         .foregroundColor(.orange)
                     Text(errMsg)
                         .font(.subheadline)
-                        .foregroundColor(.white)
+                        .foregroundColor(.primary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 20)
                     Button("返回瀏覽器") {
+                        CueLagHaptics.impact(.light)
                         coordinator.stopSession(dismissPlayer: true)
                     }
                     .buttonStyle(.borderedProminent)
@@ -167,77 +217,81 @@ struct CueLagPlayerView: View {
         .background(Color.black)
     }
 
-    // MARK: - In-App Custom Bilingual Subtitle Box
+    // MARK: - Signature Element: Dedicated Cinema Bilingual Subtitle Band
 
     private var bilingualSubtitlePanel: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 6) {
             if !coordinator.activeTranslatedText.isEmpty {
                 Text(coordinator.activeTranslatedText)
-                    .font(.system(size: settings.subtitleFontSize, weight: .bold))
-                    .foregroundColor(.white)
+                    .font(.system(size: scaledSubtitleSize, weight: .bold))
+                    .foregroundColor(.primary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
+                    .id(coordinator.activeCueID)
+                    .transition(.opacity)
 
                 if settings.showBilingualOverlay && !coordinator.activeOriginalText.isEmpty {
                     Text(coordinator.activeOriginalText)
-                        .font(.system(size: max(12, settings.subtitleFontSize - 4), weight: .regular))
-                        .foregroundColor(.white.opacity(0.72))
+                        .font(.system(size: max(12, scaledSubtitleSize - 4), weight: .regular))
+                        .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
-                Text(coordinator.state == .playing && coordinator.cues.isEmpty ? "等待語音翻譯同步中…" : " ")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.45))
+                HStack(spacing: 6) {
+                    if coordinator.state == .playing && coordinator.cues.isEmpty {
+                        Image(systemName: "waveform")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text("等待語音翻譯同步中…")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text(" ")
+                            .font(.footnote)
+                    }
+                }
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 68)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(red: 0.08, green: 0.09, blue: 0.14))
+        .frame(maxWidth: .infinity, minHeight: 74)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color(.secondarySystemBackground))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: coordinator.activeTranslatedText)
     }
 
-    // MARK: - Quick Controls
+    // MARK: - Quick Controls (Restrained Color Budget — Subtle Tints, Zero Competing Solid Accents)
 
     private var controlBar: some View {
-        HStack(spacing: 12) {
-            Button {
+        HStack(spacing: 8) {
+            controlChip(
+                title: "延遲 \(Int(settings.delaySeconds))s",
+                systemImage: "clock.arrow.circlepath",
+                isActive: showDelayControls
+            ) {
+                CueLagHaptics.selection()
                 showDelayControls.toggle()
-            } label: {
-                Label("延遲 \(Int(settings.delaySeconds))s", systemImage: "clock.arrow.circlepath")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(showDelayControls ? Color.accentColor : Color.white.opacity(0.12))
-                    .foregroundColor(.white)
-                    .clipShape(Capsule())
             }
 
-            Button {
+            controlChip(
+                title: "雙語",
+                systemImage: "character.bubble",
+                isActive: settings.showBilingualOverlay
+            ) {
+                CueLagHaptics.selection()
                 settings.showBilingualOverlay.toggle()
-            } label: {
-                Label("雙語", systemImage: "character.bubble")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(settings.showBilingualOverlay ? Color.accentColor : Color.white.opacity(0.12))
-                    .foregroundColor(.white)
-                    .clipShape(Capsule())
             }
 
-            Button {
+            controlChip(
+                title: "逐字稿",
+                systemImage: "list.bullet.rectangle",
+                isActive: showTranscriptPanel
+            ) {
+                CueLagHaptics.selection()
                 showTranscriptPanel.toggle()
-            } label: {
-                Label("逐字稿", systemImage: "list.bullet.rectangle")
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(showTranscriptPanel ? Color.accentColor : Color.white.opacity(0.12))
-                    .foregroundColor(.white)
-                    .clipShape(Capsule())
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             if !coordinator.cues.isEmpty {
                 ShareLink(
@@ -245,32 +299,73 @@ struct CueLagPlayerView: View {
                     subject: Text(coordinator.currentSource?.title ?? "CueLag 逐字稿")
                 ) {
                     Image(systemName: "square.and.arrow.up")
-                        .font(.subheadline)
-                        .foregroundColor(.white.opacity(0.85))
+                        .font(.body)
+                        .foregroundColor(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("分享或匯出逐字稿")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(Color(white: 0.1))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .background(Color(.systemBackground))
     }
 
-    // MARK: - Delay & Lip-Sync Fine-Tune Drawer
+    private func controlChip(
+        title: String,
+        systemImage: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .background(
+                    Capsule()
+                        .fill(isActive ? Color.accentColor.opacity(0.22) : Color(.tertiarySystemFill))
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(isActive ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
+                )
+                .foregroundColor(isActive ? .accentColor : .secondary)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isActive ? "已開啟" : "已關閉")
+    }
+
+    // MARK: - Delay & Lip-Sync Fine-Tune Drawer (Single Prominent Action)
 
     private var delayTuningPanel: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             HStack {
-                Text("影音延遲緩衝：\(Int(settings.delaySeconds)) 秒")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.white)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("影音延遲緩衝")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text("\(Int(settings.delaySeconds)) 秒")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundColor(.primary)
+                }
+
                 Spacer()
-                Button("立即重對齊") {
+
+                Button {
+                    CueLagHaptics.notification(.success)
                     coordinator.updateDelay(settings.delaySeconds)
                     coordinator.resyncPlayerToCurrentDelay()
+                } label: {
+                    Label("立即重對齊", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.footnote.weight(.semibold))
                 }
-                .font(.caption.weight(.bold))
                 .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
+                .controlSize(.small)
             }
 
             Slider(value: $settings.delaySeconds, in: 5...25, step: 1)
@@ -279,96 +374,205 @@ struct CueLagPlayerView: View {
                     coordinator.updateDelay(newVal)
                 }
 
+            Divider()
+
             HStack {
-                Text("字幕微調：\(String(format: "%+.1f", settings.subtitleOffsetSeconds)) 秒")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.85))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("字幕微調")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text("\(String(format: "%+.1f", settings.subtitleOffsetSeconds)) 秒")
+                        .font(.subheadline.weight(.medium).monospacedDigit())
+                        .foregroundColor(.primary)
+                }
+
+                if settings.subtitleOffsetSeconds != 0 {
+                    Button("歸零") {
+                        CueLagHaptics.selection()
+                        settings.subtitleOffsetSeconds = 0
+                        coordinator.updateSubtitleOffset(0)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .padding(.leading, 6)
+                }
+
                 Spacer()
-                Stepper("", value: $settings.subtitleOffsetSeconds, in: -4.0...4.0, step: 0.5)
+
+                Stepper("字幕微調", value: $settings.subtitleOffsetSeconds, in: -4.0...4.0, step: 0.5)
                     .labelsHidden()
                     .onChange(of: settings.subtitleOffsetSeconds) { newOffset in
+                        CueLagHaptics.selection()
                         coordinator.updateSubtitleOffset(newOffset)
                     }
             }
 
-            Text("提示：點播放器右上角子母畫面按鈕，或直接上滑回主畫面，系統 PiP 會自動顯示原生同步字幕。")
+            Text("提示：點播放器子母畫面或直接上滑回主畫面，PiP 與全螢幕都會自動顯示同步字幕。")
                 .font(.caption2)
-                .foregroundColor(.white.opacity(0.55))
+                .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(white: 0.13))
+        .padding(14)
+        .background(Color(.tertiarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(.systemBackground))
     }
 
-    // MARK: - Live Transcript Feed
+    // MARK: - Live Transcript Feed (Non-Fighting Auto-Scroll + Streaming Line at Bottom)
 
     private var liveTranscriptList: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if !coordinator.livePreviewText.isEmpty {
-                        HStack(alignment: .top, spacing: 8) {
-                            Text("超前")
-                                .font(.caption2.weight(.bold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.28))
-                                .foregroundColor(.accentColor)
-                                .clipShape(Capsule())
-
-                            Text(coordinator.livePreviewText)
-                                .font(.caption)
-                                .foregroundColor(.white.opacity(0.68))
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(coordinator.cues) { cue in
+                            transcriptRow(cue)
+                                .id(cue.id)
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 8)
-                    }
 
-                    ForEach(coordinator.cues) { cue in
-                        let isActive = coordinator.activeCueID == cue.id
-                        let canSeek = (coordinator.currentSource?.isLive == false)
-                        Button {
-                            if canSeek {
-                                coordinator.seekToCue(cue)
-                            }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text(cue.formattedElapsed)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundColor(isActive ? .yellow : .accentColor)
-                                    Text(cue.translatedText)
-                                        .font(.subheadline.weight(isActive ? .semibold : .regular))
-                                        .foregroundColor(isActive ? .yellow : .white)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer(minLength: 0)
-                                }
-                                if settings.showBilingualOverlay && !cue.originalText.isEmpty {
-                                    Text(cue.originalText)
-                                        .font(.caption2)
-                                        .foregroundColor(.white.opacity(0.55))
-                                        .padding(.leading, 44)
-                                        .multilineTextAlignment(.leading)
-                                }
+                        if !coordinator.livePreviewText.isEmpty {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Label("超前", systemImage: "waveform")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.2))
+                                    .foregroundColor(.accentColor)
+                                    .clipShape(Capsule())
+
+                                Text(coordinator.livePreviewText)
+                                    .font(.footnote)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 4)
-                            .background(isActive ? Color.accentColor.opacity(0.18) : Color.clear)
+                            .padding(.vertical, 8)
+                            .id("cuelag-live-tail")
                         }
-                        .buttonStyle(.plain)
-                        .id(cue.id)
                     }
+                    .padding(.top, 8)
+                    .padding(.bottom, 24)
                 }
-                .padding(.bottom, 20)
+                .background(Color(.systemBackground))
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 16).onChanged { value in
+                        // User swiped down to read older lines above -> stop fighting their scroll!
+                        if value.translation.height > 20 && autoScrollEnabled {
+                            autoScrollEnabled = false
+                        }
+                    }
+                )
+                .onChange(of: coordinator.cues.count) { _ in
+                    guard autoScrollEnabled else { return }
+                    scrollToLatest(proxy: proxy)
+                }
+
+                if !autoScrollEnabled && !coordinator.cues.isEmpty {
+                    Button {
+                        CueLagHaptics.impact(.light)
+                        autoScrollEnabled = true
+                        scrollToLatest(proxy: proxy)
+                    } label: {
+                        Label("最新字幕", systemImage: "arrow.down")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 40)
+                            .background {
+                                if reduceTransparency {
+                                    Capsule().fill(Color(.secondarySystemBackground))
+                                } else {
+                                    Capsule().fill(.regularMaterial)
+                                }
+                            }
+                            .overlay(Capsule().stroke(Color(.separator).opacity(0.5), lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 14)
+                    .transition(.opacity)
+                    .accessibilityLabel("捲動並鎖定至最新字幕")
+                }
             }
-            .background(Color(white: 0.06))
-            .onChange(of: coordinator.cues.count) { _ in
-                if let lastID = coordinator.cues.last?.id {
-                    withAnimation {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptRow(_ cue: SubtitleCue) -> some View {
+        let isActive = coordinator.activeCueID == cue.id
+        let canSeek = (coordinator.currentSource?.isLive == false)
+
+        let rowBody = HStack(alignment: .top, spacing: 10) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(isActive ? Color.accentColor : Color.clear)
+                .frame(width: 3)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(cue.formattedElapsed)
+                        .font(.caption.monospacedDigit().weight(isActive ? .semibold : .regular))
+                        .foregroundColor(isActive ? .accentColor : .secondary)
+                        .frame(minWidth: 42, alignment: .leading)
+
+                    Text(cue.translatedText)
+                        .font(.subheadline.weight(isActive ? .semibold : .regular))
+                        .foregroundColor(.primary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 0)
                 }
+
+                if settings.showBilingualOverlay && !cue.originalText.isEmpty {
+                    Text(cue.originalText)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.leading, 50)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
+        )
+        .padding(.horizontal, 6)
+        .contentShape(Rectangle())
+
+        if canSeek {
+            Button {
+                CueLagHaptics.selection()
+                coordinator.seekToCue(cue)
+            } label: {
+                rowBody
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("點擊跳轉至 \(cue.formattedElapsed)")
+        } else {
+            rowBody
+        }
+    }
+
+    private func scrollToLatest(proxy: ScrollViewProxy) {
+        let performScroll = {
+            if !coordinator.livePreviewText.isEmpty {
+                proxy.scrollTo("cuelag-live-tail", anchor: .bottom)
+            } else if let lastID = coordinator.cues.last?.id {
+                proxy.scrollTo(lastID, anchor: .bottom)
+            }
+        }
+        if reduceMotion {
+            performScroll()
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                performScroll()
             }
         }
     }

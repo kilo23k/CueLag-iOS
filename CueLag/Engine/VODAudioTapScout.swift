@@ -12,22 +12,44 @@ final class VODAudioTapScout {
         var channels: Int = 2
         var isNonInterleaved: Bool = true
         let processingQueue = DispatchQueue(label: "com.cuelag.vodtap.resample", qos: .userInitiated)
+        let generationLock = NSLock()
+        var seekGeneration: UInt64 = 0
         var pcmAccumulator = Data()
         var fractionalPosition: Double = 0.0
         var lastSample: Float = 0.0
         var currentSecondsProvider: (() -> Double)?
         var onPCMChunk: ((Data, Double) -> Void)?
 
+        func currentGeneration() -> UInt64 {
+            generationLock.lock()
+            defer { generationLock.unlock() }
+            return seekGeneration
+        }
+
+        func resetForSeek() {
+            generationLock.lock()
+            seekGeneration &+= 1
+            generationLock.unlock()
+
+            processingQueue.async { [weak self] in
+                guard let self else { return }
+                self.pcmAccumulator.removeAll(keepingCapacity: true)
+                self.fractionalPosition = 0.0
+                self.lastSample = 0.0
+            }
+        }
+
         func handleAudioBuffer(monoFloatSamples: [Float]) {
             guard !monoFloatSamples.isEmpty else { return }
             let srcRate = sampleRate
+            let capturedGen = currentGeneration()
             processingQueue.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.currentGeneration() == capturedGen else { return }
                 let targetRate = 16000.0
                 let ratio = srcRate / targetRate
                 guard ratio > 0 else { return }
 
-                var pos = self.fractionalPosition
+                var pos = max(0.0, self.fractionalPosition)
                 let count = monoFloatSamples.count
                 var outInt16: [Int16] = []
                 outInt16.reserveCapacity(Int(Double(count) / ratio) + 4)
@@ -35,7 +57,7 @@ final class VODAudioTapScout {
                 while pos < Double(count) {
                     let idx0 = Int(pos)
                     let frac = Float(pos - Double(idx0))
-                    let s0 = idx0 < count ? monoFloatSamples[idx0] : self.lastSample
+                    let s0 = (idx0 >= 0 && idx0 < count) ? monoFloatSamples[idx0] : self.lastSample
                     let s1 = (idx0 + 1) < count ? monoFloatSamples[idx0 + 1] : s0
                     let interpolated = s0 + (s1 - s0) * frac
                     let clamped = max(-1.0, min(1.0, interpolated))
@@ -58,6 +80,10 @@ final class VODAudioTapScout {
 
                 let chunkSize = 3200 // 100ms at 16kHz 16-bit mono
                 while self.pcmAccumulator.count >= chunkSize {
+                    guard self.currentGeneration() == capturedGen else {
+                        self.pcmAccumulator.removeAll(keepingCapacity: true)
+                        return
+                    }
                     let chunk = self.pcmAccumulator.prefix(chunkSize)
                     self.pcmAccumulator.removeFirst(chunkSize)
                     let sec = self.currentSecondsProvider?() ?? 0
@@ -229,6 +255,7 @@ final class VODAudioTapScout {
 
     func seek(toSeconds seconds: Double) {
         let clamped = max(0, seconds)
+        tapContext?.resetForSeek()
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         setCurrentPlaybackSeconds(clamped)
         scoutPlayer?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)

@@ -49,6 +49,21 @@ final class LocalHLSProxyServer {
         stateLock.unlock()
     }
 
+    private final class OnceGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+
+        func tryClaim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if claimed { return false }
+            claimed = true
+            return true
+        }
+    }
+
+    private var lastRefreshDate: [Int: Date] = [:]
+
     func start() async throws -> URL {
         stop()
 
@@ -60,8 +75,7 @@ final class LocalHLSProxyServer {
         self.listener = newListener
 
         return try await withCheckedThrowingContinuation { continuation in
-            var resumed = false
-            let resumeLock = NSLock()
+            let gate = OnceGate()
 
             newListener.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
@@ -71,23 +85,13 @@ final class LocalHLSProxyServer {
                         self.stateLock.lock()
                         self.port = assignedPort
                         self.stateLock.unlock()
-                        resumeLock.lock()
-                        if !resumed {
-                            resumed = true
-                            resumeLock.unlock()
+                        if gate.tryClaim() {
                             continuation.resume(returning: URL(string: "http://127.0.0.1:\(assignedPort)")!)
-                        } else {
-                            resumeLock.unlock()
                         }
                     }
                 case .failed(let err):
-                    resumeLock.lock()
-                    if !resumed {
-                        resumed = true
-                        resumeLock.unlock()
+                    if gate.tryClaim() {
                         continuation.resume(throwing: err)
-                    } else {
-                        resumeLock.unlock()
                     }
                 default:
                     break
@@ -113,6 +117,7 @@ final class LocalHLSProxyServer {
         targetDurations.removeAll()
         playlistVersions.removeAll()
         endedPlaylists.removeAll()
+        lastRefreshDate.removeAll()
         publishedEndSeq = nil
         poToken = nil
         stateLock.unlock()
@@ -137,6 +142,7 @@ final class LocalHLSProxyServer {
         targetDurations.removeAll()
         playlistVersions.removeAll()
         endedPlaylists.removeAll()
+        lastRefreshDate.removeAll()
         publishedEndSeq = nil
         primaryTimelinePlaylistID = primaryAudioPlaylistID
 
@@ -232,6 +238,22 @@ final class LocalHLSProxyServer {
         defer { stateLock.unlock() }
         let list = segmentHistory[playlistID] ?? []
         return list.reduce(0.0) { $0 + $1.duration }
+    }
+
+    /// Pre-warms video variant playlists (lightweight ~1KB .m3u8 text only) during initial live buffering
+    /// so every video quality has the exact same delayed segment history when AVPlayer starts!
+    func prefetchVideoPlaylists(excluding audioPlaylistID: Int) async {
+        stateLock.lock()
+        let ids = upstreamPlaylists.keys.filter { $0 != audioPlaylistID }.sorted()
+        stateLock.unlock()
+
+        await withTaskGroup(of: Void.self) { group in
+            for id in ids {
+                group.addTask { [weak self] in
+                    await self?.refreshUpstreamPlaylistIfNeeded(playlistID: id, force: true)
+                }
+            }
+        }
     }
 
     // MARK: - HTTP Connection Handling
@@ -364,7 +386,21 @@ final class LocalHLSProxyServer {
         sendResponse(connection: connection, status: "404 Not Found", contentType: "text/plain", body: Data("Not Found".utf8))
     }
 
-    private func refreshUpstreamPlaylistIfNeeded(playlistID: Int) async {
+    private func refreshUpstreamPlaylistIfNeeded(playlistID: Int, force: Bool = false) async {
+        stateLock.lock()
+        let isAlreadyVOD = endedPlaylists.contains(playlistID)
+        let recent = lastRefreshDate[playlistID]
+        if isAlreadyVOD && !(segmentHistory[playlistID]?.isEmpty ?? true) {
+            stateLock.unlock()
+            return
+        }
+        if !force, let recent, Date().timeIntervalSince(recent) < 0.6 {
+            stateLock.unlock()
+            return
+        }
+        lastRefreshDate[playlistID] = Date()
+        stateLock.unlock()
+
         let (upstreamURL, headers, token) = snapshotUpstream(playlistID: playlistID)
         guard let upstreamURL else { return }
 
