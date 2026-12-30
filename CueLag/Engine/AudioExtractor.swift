@@ -119,7 +119,7 @@ enum AudioExtractor {
             let status = CMBlockBufferGetDataPointer(
                 blockBuffer,
                 atOffset: 0,
-                lengthAtByteOffsetOut: &lengthAtOffset,
+                lengthAtOffsetOut: &lengthAtOffset,
                 totalLengthOut: &totalLength,
                 dataPointerOut: &dataPointer
             )
