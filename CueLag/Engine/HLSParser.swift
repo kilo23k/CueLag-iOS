@@ -1,0 +1,224 @@
+import Foundation
+
+struct HLSAudioRendition {
+    let groupID: String
+    let name: String
+    let language: String?
+    let isDefault: Bool
+    let uri: URL
+    let rawAttributeLine: String
+}
+
+struct HLSStreamVariant {
+    let bandwidth: Int
+    let resolution: String?
+    let codecs: String?
+    let audioGroupID: String?
+    let uri: URL
+    let rawStreamInfLine: String
+}
+
+struct HLSMasterPlaylist {
+    let baseURL: URL
+    let audioRenditions: [HLSAudioRendition]
+    let variants: [HLSStreamVariant]
+    let rawLines: [String]
+}
+
+struct HLSMediaSegment: Equatable {
+    let sequence: Int
+    let duration: Double
+    let uri: URL
+    let initMapURI: URL?
+    let programDateTime: String?
+    let hasDiscontinuity: Bool
+    let keyLine: String?
+}
+
+struct HLSMediaPlaylist {
+    let baseURL: URL
+    let version: Int
+    let targetDuration: Int
+    let mediaSequence: Int
+    let isEnded: Bool
+    let segments: [HLSMediaSegment]
+}
+
+enum HLSParser {
+    static func isMasterPlaylist(_ text: String) -> Bool {
+        text.contains("#EXT-X-STREAM-INF")
+    }
+
+    static func parseMaster(text: String, baseURL: URL) -> HLSMasterPlaylist {
+        let lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
+        var audioRenditions: [HLSAudioRendition] = []
+        var variants: [HLSStreamVariant] = []
+
+        var i = 0
+        while i < lines.count {
+            let line = lines[i].trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXT-X-MEDIA:") {
+                let attrs = parseAttributes(String(line.dropFirst("#EXT-X-MEDIA:".count)))
+                if attrs["TYPE"] == "AUDIO",
+                   let uriString = attrs["URI"],
+                   let resolved = URL(string: uriString, relativeTo: baseURL)?.absoluteURL {
+                    let rendition = HLSAudioRendition(
+                        groupID: attrs["GROUP-ID"] ?? "audio",
+                        name: attrs["NAME"] ?? "Audio",
+                        language: attrs["LANGUAGE"],
+                        isDefault: attrs["DEFAULT"] == "YES",
+                        uri: resolved,
+                        rawAttributeLine: line
+                    )
+                    audioRenditions.append(rendition)
+                }
+            } else if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                let attrs = parseAttributes(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
+                var nextIdx = i + 1
+                while nextIdx < lines.count {
+                    let candidate = lines[nextIdx].trimmingCharacters(in: .whitespaces)
+                    if !candidate.isEmpty && !candidate.hasPrefix("#") {
+                        if let resolved = URL(string: candidate, relativeTo: baseURL)?.absoluteURL {
+                            let variant = HLSStreamVariant(
+                                bandwidth: Int(attrs["BANDWIDTH"] ?? "") ?? 0,
+                                resolution: attrs["RESOLUTION"],
+                                codecs: attrs["CODECS"],
+                                audioGroupID: attrs["AUDIO"],
+                                uri: resolved,
+                                rawStreamInfLine: line
+                            )
+                            variants.append(variant)
+                        }
+                        i = nextIdx
+                        break
+                    }
+                    nextIdx += 1
+                }
+            }
+            i += 1
+        }
+
+        return HLSMasterPlaylist(
+            baseURL: baseURL,
+            audioRenditions: audioRenditions,
+            variants: variants,
+            rawLines: lines
+        )
+    }
+
+    static func parseMedia(text: String, baseURL: URL) -> HLSMediaPlaylist {
+        let lines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
+        var version = 3
+        var targetDuration = 4
+        var mediaSequence = 0
+        var isEnded = false
+        var currentInitMap: URL?
+        var currentKeyLine: String?
+        var pendingDuration: Double?
+        var pendingPDT: String?
+        var pendingDiscontinuity = false
+        var segments: [HLSMediaSegment] = []
+
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+
+            if line.hasPrefix("#EXT-X-VERSION:") {
+                version = Int(line.dropFirst("#EXT-X-VERSION:".count)) ?? version
+            } else if line.hasPrefix("#EXT-X-TARGETDURATION:") {
+                targetDuration = Int(Double(line.dropFirst("#EXT-X-TARGETDURATION:".count)) ?? Double(targetDuration))
+            } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                mediaSequence = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)) ?? mediaSequence
+            } else if line.hasPrefix("#EXT-X-MAP:") {
+                let attrs = parseAttributes(String(line.dropFirst("#EXT-X-MAP:".count)))
+                if let uriStr = attrs["URI"],
+                   let resolved = URL(string: uriStr, relativeTo: baseURL)?.absoluteURL {
+                    currentInitMap = resolved
+                }
+            } else if line.hasPrefix("#EXT-X-KEY:") {
+                currentKeyLine = line
+            } else if line.hasPrefix("#EXT-X-PROGRAM-DATE-TIME:") {
+                pendingPDT = String(line.dropFirst("#EXT-X-PROGRAM-DATE-TIME:".count))
+            } else if line == "#EXT-X-DISCONTINUITY" {
+                pendingDiscontinuity = true
+            } else if line == "#EXT-X-ENDLIST" {
+                isEnded = true
+            } else if line.hasPrefix("#EXTINF:") {
+                let body = String(line.dropFirst("#EXTINF:".count))
+                let durString = body.split(separator: ",").first.map(String.init) ?? "2.0"
+                pendingDuration = Double(durString) ?? 2.0
+            } else if !line.hasPrefix("#") {
+                if let dur = pendingDuration,
+                   let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+                    let seq = mediaSequence + segments.count
+                    segments.append(
+                        HLSMediaSegment(
+                            sequence: seq,
+                            duration: dur,
+                            uri: resolved,
+                            initMapURI: currentInitMap,
+                            programDateTime: pendingPDT,
+                            hasDiscontinuity: pendingDiscontinuity,
+                            keyLine: currentKeyLine
+                        )
+                    )
+                }
+                pendingDuration = nil
+                pendingPDT = nil
+                pendingDiscontinuity = false
+            }
+        }
+
+        return HLSMediaPlaylist(
+            baseURL: baseURL,
+            version: version,
+            targetDuration: max(1, targetDuration),
+            mediaSequence: mediaSequence,
+            isEnded: isEnded,
+            segments: segments
+        )
+    }
+
+    static func parseAttributes(_ raw: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var key = ""
+        var value = ""
+        var readingValue = false
+        var inQuotes = false
+
+        for ch in raw {
+            if !readingValue {
+                if ch == "=" {
+                    readingValue = true
+                } else if ch != "," && ch != " " {
+                    key.append(ch)
+                }
+            } else {
+                if ch == "\"" {
+                    inQuotes.toggle()
+                } else if ch == "," && !inQuotes {
+                    if !key.isEmpty {
+                        result[key.trimmingCharacters(in: .whitespaces)] = value
+                    }
+                    key = ""
+                    value = ""
+                    readingValue = false
+                } else {
+                    value.append(ch)
+                }
+            }
+        }
+        if !key.isEmpty {
+            result[key.trimmingCharacters(in: .whitespaces)] = value
+        }
+        return result
+    }
+}
