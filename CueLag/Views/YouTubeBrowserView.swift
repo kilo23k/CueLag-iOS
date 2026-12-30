@@ -640,7 +640,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                 if (!url || typeof url !== 'string') return;
                 var m1 = url.match(/[?&]pot=([^&]+)/);
                 if (m1 && m1[1]) { reportPoToken(decodeURIComponent(m1[1])); return; }
-                var m2 = url.match(/\/pot\/([^\/]+)/);
+                var m2 = url.match(new RegExp('/pot/([^/]+)'));
                 if (m2 && m2[1]) { reportPoToken(decodeURIComponent(m2[1])); }
             } catch (e) {}
         }
