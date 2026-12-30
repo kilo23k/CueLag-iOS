@@ -18,6 +18,10 @@ final class LocalHLSProxyServer {
     private var endedPlaylists: Set<Int> = []
     private var primaryTimelinePlaylistID: Int = 0
     private var delaySeconds: Double = 10.0
+    private var storedMasterPlaylist: HLSMasterPlaylist?
+    private var storedSingleMediaURL: URL?
+    private var storedLanguageCode: String = "zh-Hant"
+    private var qualityPreference: StreamQualityPreference = .highest
     /// Monotonic delayed live edge sequence shared across ALL video variants and subtitles.m3u8
     /// so AVPlayer NEVER sees the live edge regress or stall on duplicate final segments!
     private var publishedEndSeq: Int?
@@ -116,6 +120,8 @@ final class LocalHLSProxyServer {
         stateLock.lock()
         port = 0
         masterPlaylistContent = ""
+        storedMasterPlaylist = nil
+        storedSingleMediaURL = nil
         upstreamPlaylists.removeAll()
         segmentHistory.removeAll()
         targetDurations.removeAll()
@@ -135,13 +141,19 @@ final class LocalHLSProxyServer {
         primaryAudioPlaylistID: Int,
         headers: [String: String],
         poToken: String? = nil,
-        languageCode: String
+        languageCode: String,
+        quality: StreamQualityPreference = .highest
     ) {
         stateLock.lock()
         defer { stateLock.unlock() }
 
         upstreamHeaders = headers
         self.poToken = poToken
+        storedMasterPlaylist = masterPlaylist
+        storedSingleMediaURL = singleMediaURL
+        storedLanguageCode = languageCode
+        qualityPreference = quality
+
         upstreamPlaylists.removeAll()
         segmentHistory.removeAll()
         targetDurations.removeAll()
@@ -153,28 +165,104 @@ final class LocalHLSProxyServer {
         primaryTimelinePlaylistID = primaryAudioPlaylistID
 
         var nextID = 0
+        if let master = masterPlaylist {
+            for audio in master.audioRenditions {
+                upstreamPlaylists[nextID] = audio.uri
+                nextID += 1
+            }
+            for variant in master.variants {
+                upstreamPlaylists[nextID] = variant.uri
+                nextID += 1
+            }
+        } else if let mediaURL = singleMediaURL {
+            upstreamPlaylists[0] = mediaURL
+            primaryTimelinePlaylistID = 0
+        }
+
+        rebuildMasterPlaylistContentLocked()
+    }
+
+    func setQualityPreference(_ quality: StreamQualityPreference) {
+        stateLock.lock()
+        qualityPreference = quality
+        loggedFirstServePlaylists.removeAll()
+        rebuildMasterPlaylistContentLocked()
+        stateLock.unlock()
+    }
+
+    private func variantShortSideHeight(_ resolution: String?) -> Int? {
+        guard let resolution else { return nil }
+        let parts = resolution.lowercased().split(separator: "x")
+        guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]), w > 0, h > 0 else {
+            return nil
+        }
+        return min(w, h)
+    }
+
+    private func selectVariants(from variants: [HLSStreamVariant], preference: StreamQualityPreference) -> [(index: Int, variant: HLSStreamVariant)] {
+        let indexed = variants.enumerated().map { (index: $0.offset, variant: $0.element) }
+        guard indexed.count > 1, preference != .auto else { return indexed }
+
+        switch preference {
+        case .auto:
+            return indexed
+        case .highest:
+            if let best = indexed.max(by: { a, b in
+                let ha = variantShortSideHeight(a.variant.resolution) ?? 0
+                let hb = variantShortSideHeight(b.variant.resolution) ?? 0
+                if ha != hb { return ha < hb }
+                return a.variant.bandwidth < b.variant.bandwidth
+            }) {
+                return [best]
+            }
+            return indexed
+        case .p720:
+            let cap = 720
+            let within = indexed.filter { (variantShortSideHeight($0.variant.resolution) ?? 0) <= cap }
+            let pool = within.isEmpty ? indexed : within
+            if let best = pool.max(by: { a, b in
+                let ha = variantShortSideHeight(a.variant.resolution) ?? 0
+                let hb = variantShortSideHeight(b.variant.resolution) ?? 0
+                if ha != hb { return ha < hb }
+                return a.variant.bandwidth < b.variant.bandwidth
+            }) {
+                return [best]
+            }
+            return indexed
+        case .p480:
+            let cap = 480
+            let within = indexed.filter { (variantShortSideHeight($0.variant.resolution) ?? 0) <= cap }
+            let pool = within.isEmpty ? indexed : within
+            if let best = pool.max(by: { a, b in
+                let ha = variantShortSideHeight(a.variant.resolution) ?? 0
+                let hb = variantShortSideHeight(b.variant.resolution) ?? 0
+                if ha != hb { return ha < hb }
+                return a.variant.bandwidth < b.variant.bandwidth
+            }) {
+                return [best]
+            }
+            return indexed
+        }
+    }
+
+    private func rebuildMasterPlaylistContentLocked() {
         var outLines: [String] = []
         outLines.append("#EXTM3U")
         outLines.append("#EXT-X-VERSION:6")
-        outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"cuelag-subs\",NAME=\"CueLag 字幕\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"\(languageCode)\",URI=\"/subtitles.m3u8\"")
+        outLines.append("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"cuelag-subs\",NAME=\"CueLag 字幕\",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE=\"\(storedLanguageCode)\",URI=\"/subtitles.m3u8\"")
 
-        if let master = masterPlaylist {
-            // 1. Register audio renditions first so IDs match primaryAudioPlaylistID cleanly
-            for audio in master.audioRenditions {
-                let id = nextID
-                nextID += 1
-                upstreamPlaylists[id] = audio.uri
-                let rewritten = replaceURI(in: audio.rawAttributeLine, with: "/playlist/\(id).m3u8")
+        if let master = storedMasterPlaylist {
+            // 1. Keep all audio renditions at their stable IDs (0 ..< audioRenditions.count)
+            for (idx, audio) in master.audioRenditions.enumerated() {
+                let rewritten = replaceURI(in: audio.rawAttributeLine, with: "/playlist/\(idx).m3u8")
                 outLines.append(rewritten)
             }
 
-            // 2. Register video/muxed stream variants and attach SUBTITLES="cuelag-subs"
-            for variant in master.variants {
-                let id = nextID
-                nextID += 1
-                upstreamPlaylists[id] = variant.uri
-
-                var infLine = variant.rawStreamInfLine
+            // 2. Emit selected video variants at their stable IDs (audioRenditions.count + variantIndex)
+            let chosen = selectVariants(from: master.variants, preference: qualityPreference)
+            for item in chosen {
+                let id = master.audioRenditions.count + item.index
+                var infLine = item.variant.rawStreamInfLine
                 if infLine.contains("SUBTITLES=") {
                     infLine = replaceAttribute(in: infLine, key: "SUBTITLES", newValue: "\"cuelag-subs\"")
                 } else {
@@ -183,9 +271,7 @@ final class LocalHLSProxyServer {
                 outLines.append(infLine)
                 outLines.append("/playlist/\(id).m3u8")
             }
-        } else if let mediaURL = singleMediaURL {
-            upstreamPlaylists[0] = mediaURL
-            primaryTimelinePlaylistID = 0
+        } else if storedSingleMediaURL != nil {
             outLines.append("#EXT-X-STREAM-INF:BANDWIDTH=2500000,SUBTITLES=\"cuelag-subs\"")
             outLines.append("/playlist/0.m3u8")
         }

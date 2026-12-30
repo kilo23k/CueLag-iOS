@@ -13,6 +13,11 @@ struct RootTabView: View {
     var body: some View {
         rootTabContainer
             .tint(Color.accentColor)
+            .onChange(of: coordinator.pendingBrowserURL) { newURL in
+                if let newURL, !newURL.isEmpty {
+                    selectedTab = 0
+                }
+            }
             .fullScreenCover(isPresented: $coordinator.isShowingPlayer) {
                 CueLagPlayerView()
                     .environmentObject(settings)

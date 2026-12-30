@@ -15,7 +15,26 @@ struct CueLagPlayerView: View {
 
     @State private var showTranscriptPanel: Bool = true
     @State private var showDelayControls: Bool = false
+    @State private var showQuickGlossarySheet: Bool = false
     @State private var autoScrollEnabled: Bool = true
+
+    private var currentModeIsLive: Bool {
+        coordinator.currentSessionIsLive
+    }
+
+    private var currentModeDelay: Double {
+        settings.preferredDelay(isLive: currentModeIsLive)
+    }
+
+    private var currentModeDelayBinding: Binding<Double> {
+        Binding(
+            get: { settings.preferredDelay(isLive: currentModeIsLive) },
+            set: { newVal in
+                settings.setDelay(newVal, isLive: currentModeIsLive)
+                coordinator.updateDelay(newVal)
+            }
+        )
+    }
 
     private var scaledSubtitleSize: CGFloat {
         let scaleFactor = max(0.85, min(1.8, dynamicTypeBaseline / 17.0))
@@ -47,6 +66,9 @@ struct CueLagPlayerView: View {
         .background(Color(.systemBackground).ignoresSafeArea())
         .preferredColorScheme(.dark)
         .animation(reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.22), value: showDelayControls)
+        .sheet(isPresented: $showQuickGlossarySheet) {
+            quickGlossarySheet
+        }
     }
 
     // MARK: - Top Status Bar (44pt Accessible Targets + Non-Color-Only Status Semantics)
@@ -99,7 +121,7 @@ struct CueLagPlayerView: View {
                     }
                     Text("·")
                         .accessibilityHidden(true)
-                    Text("延遲 \(Int(settings.delaySeconds))s")
+                    Text("延遲 \(Int(currentModeDelay))s")
                     Text("·")
                         .accessibilityHidden(true)
                     Text("\(coordinator.cues.count) 句")
@@ -280,38 +302,50 @@ struct CueLagPlayerView: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: coordinator.activeTranslatedText)
     }
 
-    // MARK: - Quick Controls (Restrained Color Budget — Subtle Tints, Zero Competing Solid Accents)
+    // MARK: - Quick Controls (Restrained Color Budget + Quick Glossary Switcher)
 
     private var controlBar: some View {
-        HStack(spacing: 8) {
-            controlChip(
-                title: "延遲 \(Int(settings.delaySeconds))s",
-                systemImage: "clock.arrow.circlepath",
-                isActive: showDelayControls
-            ) {
-                CueLagHaptics.selection()
-                showDelayControls.toggle()
-            }
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    controlChip(
+                        title: "延遲 \(Int(currentModeDelay))s",
+                        systemImage: "clock.arrow.circlepath",
+                        isActive: showDelayControls
+                    ) {
+                        CueLagHaptics.selection()
+                        showDelayControls.toggle()
+                    }
 
-            controlChip(
-                title: "雙語",
-                systemImage: "character.bubble",
-                isActive: settings.showBilingualOverlay
-            ) {
-                CueLagHaptics.selection()
-                settings.showBilingualOverlay.toggle()
-            }
+                    controlChip(
+                        title: settings.selectedPresetIDs.isEmpty ? "詞庫" : "詞庫 \(settings.selectedPresetIDs.count)",
+                        systemImage: "text.book.closed",
+                        isActive: !settings.selectedPresetIDs.isEmpty
+                    ) {
+                        CueLagHaptics.selection()
+                        showQuickGlossarySheet = true
+                    }
 
-            controlChip(
-                title: "逐字稿",
-                systemImage: "list.bullet.rectangle",
-                isActive: showTranscriptPanel
-            ) {
-                CueLagHaptics.selection()
-                showTranscriptPanel.toggle()
-            }
+                    controlChip(
+                        title: "雙語",
+                        systemImage: "character.bubble",
+                        isActive: settings.showBilingualOverlay
+                    ) {
+                        CueLagHaptics.selection()
+                        settings.showBilingualOverlay.toggle()
+                    }
 
-            Spacer(minLength: 4)
+                    controlChip(
+                        title: "逐字稿",
+                        systemImage: "list.bullet.rectangle",
+                        isActive: showTranscriptPanel
+                    ) {
+                        CueLagHaptics.selection()
+                        showTranscriptPanel.toggle()
+                    }
+                }
+                .padding(.vertical, 2)
+            }
 
             if !coordinator.cues.isEmpty {
                 ShareLink(
@@ -342,7 +376,7 @@ struct CueLagPlayerView: View {
             Label(title, systemImage: systemImage)
                 .font(.footnote.weight(.semibold))
                 .lineLimit(1)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 11)
                 .frame(minHeight: 36)
                 .background(
                     Capsule()
@@ -360,16 +394,16 @@ struct CueLagPlayerView: View {
         .accessibilityValue(isActive ? "已開啟" : "已關閉")
     }
 
-    // MARK: - Delay & Lip-Sync Fine-Tune Drawer (Single Prominent Action)
+    // MARK: - Delay, Quality Lock & 0.2s Lip-Sync Fine-Tune Drawer
 
     private var delayTuningPanel: some View {
         VStack(spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("影音延遲緩衝")
+                    Text(currentModeIsLive ? "直播延遲緩衝（自動記憶）" : "影片延遲緩衝（自動記憶）")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    Text("\(Int(settings.delaySeconds)) 秒")
+                    Text("\(Int(currentModeDelay)) 秒")
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundColor(.primary)
                 }
@@ -378,7 +412,7 @@ struct CueLagPlayerView: View {
 
                 Button {
                     CueLagHaptics.notification(.success)
-                    coordinator.updateDelay(settings.delaySeconds)
+                    coordinator.updateDelay(currentModeDelay)
                     coordinator.resyncPlayerToCurrentDelay()
                 } label: {
                     Label("立即重對齊", systemImage: "arrow.triangle.2.circlepath")
@@ -388,17 +422,43 @@ struct CueLagPlayerView: View {
                 .controlSize(.small)
             }
 
-            Slider(value: $settings.delaySeconds, in: 5...25, step: 1)
+            Slider(value: currentModeDelayBinding, in: 5...25, step: 1)
                 .tint(.accentColor)
-                .onChange(of: settings.delaySeconds) { newVal in
-                    coordinator.updateDelay(newVal)
+
+            if coordinator.currentSource?.kind == .hls {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("直播畫質鎖定")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Text("切換不中斷翻譯")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+
+                    Picker("直播畫質", selection: $settings.preferredStreamQuality) {
+                        ForEach(StreamQualityPreference.allCases) { q in
+                            Text(q.shortName).tag(q.rawValue)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: settings.preferredStreamQuality) { newRaw in
+                        if let quality = StreamQualityPreference(rawValue: newRaw) {
+                            CueLagHaptics.selection()
+                            coordinator.updateStreamQuality(quality)
+                        }
+                    }
                 }
+            }
 
             Divider()
 
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("字幕微調")
+                    Text("字幕對嘴微調（0.2s）")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Text("\(String(format: "%+.1f", settings.subtitleOffsetSeconds)) 秒")
@@ -406,7 +466,7 @@ struct CueLagPlayerView: View {
                         .foregroundColor(.primary)
                 }
 
-                if settings.subtitleOffsetSeconds != 0 {
+                if abs(settings.subtitleOffsetSeconds) >= 0.05 {
                     Button("歸零") {
                         CueLagHaptics.selection()
                         settings.subtitleOffsetSeconds = 0
@@ -420,11 +480,12 @@ struct CueLagPlayerView: View {
 
                 Spacer()
 
-                Stepper("字幕微調", value: $settings.subtitleOffsetSeconds, in: -4.0...4.0, step: 0.5)
+                Stepper("字幕微調", value: $settings.subtitleOffsetSeconds, in: -4.0...4.0, step: 0.2)
                     .labelsHidden()
                     .onChange(of: settings.subtitleOffsetSeconds) { newOffset in
+                        let rounded = (newOffset * 10).rounded() / 10.0
                         CueLagHaptics.selection()
-                        coordinator.updateSubtitleOffset(newOffset)
+                        coordinator.updateSubtitleOffset(rounded)
                     }
             }
 
@@ -439,6 +500,42 @@ struct CueLagPlayerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Color(.systemBackground))
+    }
+
+    // MARK: - In-Player Quick K-pop Glossary Sheet (Gender-Separated + Live Hot-Reload)
+
+    private var quickGlossarySheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("勾選目前觀看的團體詞庫，點「套用並更新翻譯」就會立刻生效，不會中斷影片播放。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+
+                    GlossaryCategoryPickerView(settings: settings)
+                }
+                .padding(16)
+            }
+            .navigationTitle("快速切換詞庫包")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("關閉") {
+                        showQuickGlossarySheet = false
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("套用並更新") {
+                        CueLagHaptics.notification(.success)
+                        showQuickGlossarySheet = false
+                        coordinator.reloadGeminiWithUpdatedGlossary(settings: settings)
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     // MARK: - Live Transcript Feed (Non-Fighting Auto-Scroll + Streaming Line at Bottom)
@@ -479,7 +576,6 @@ struct CueLagPlayerView: View {
                 .background(Color(.systemBackground))
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 16).onChanged { value in
-                        // User swiped down to read older lines above -> stop fighting their scroll!
                         if value.translation.height > 20 && autoScrollEnabled {
                             autoScrollEnabled = false
                         }

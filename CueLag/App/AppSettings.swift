@@ -38,6 +38,33 @@ enum GeminiModelPreset: String, CaseIterable, Identifiable {
     }
 }
 
+enum StreamQualityPreference: String, CaseIterable, Identifiable {
+    case highest = "highest"
+    case p720 = "720p"
+    case p480 = "480p"
+    case auto = "auto"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .highest: return "最高畫質（1080p）"
+        case .p720: return "720p 平衡"
+        case .p480: return "480p 省流"
+        case .auto: return "自動（依網速）"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .highest: return "最高"
+        case .p720: return "720p"
+        case .p480: return "480p"
+        case .auto: return "自動"
+        }
+    }
+}
+
 @MainActor
 final class AppSettings: ObservableObject {
     private static let keychainService = "com.cuelag.ios.secrets"
@@ -47,8 +74,18 @@ final class AppSettings: ObservableObject {
         didSet { Self.saveKeychain(value: apiKey) }
     }
 
-    @Published var delaySeconds: Double {
-        didSet { UserDefaults.standard.set(delaySeconds, forKey: "delaySeconds") }
+    /// Delay buffer for live streams (HLS Live — YouTube Live / Weverse Live).
+    @Published var liveDelaySeconds: Double {
+        didSet { UserDefaults.standard.set(liveDelaySeconds, forKey: "liveDelaySeconds") }
+    }
+
+    /// Delay buffer for regular VOD videos / replays.
+    @Published var vodDelaySeconds: Double {
+        didSet { UserDefaults.standard.set(vodDelaySeconds, forKey: "vodDelaySeconds") }
+    }
+
+    @Published var preferredStreamQuality: String {
+        didSet { UserDefaults.standard.set(preferredStreamQuality, forKey: "preferredStreamQuality") }
     }
 
     @Published var subtitleOffsetSeconds: Double {
@@ -91,6 +128,23 @@ final class AppSettings: ObservableObject {
         didSet { UserDefaults.standard.set(Array(selectedPresetIDs), forKey: "selectedPresetIDs") }
     }
 
+    var streamQuality: StreamQualityPreference {
+        StreamQualityPreference(rawValue: preferredStreamQuality) ?? .highest
+    }
+
+    func preferredDelay(isLive: Bool) -> Double {
+        isLive ? liveDelaySeconds : vodDelaySeconds
+    }
+
+    func setDelay(_ seconds: Double, isLive: Bool) {
+        let clamped = max(5.0, min(25.0, seconds))
+        if isLive {
+            liveDelaySeconds = clamped
+        } else {
+            vodDelaySeconds = clamped
+        }
+    }
+
     var effectiveModelID: String {
         if modelPreset == GeminiModelPreset.custom.rawValue {
             let trimmed = customModelID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -110,7 +164,13 @@ final class AppSettings: ObservableObject {
     init() {
         let ud = UserDefaults.standard
         self.apiKey = Self.loadKeychain() ?? ""
-        self.delaySeconds = ud.object(forKey: "delaySeconds") as? Double ?? 10.0
+
+        // Migrate legacy single `delaySeconds` into `liveDelaySeconds` smoothly
+        let legacyDelay = ud.object(forKey: "delaySeconds") as? Double
+        self.liveDelaySeconds = ud.object(forKey: "liveDelaySeconds") as? Double ?? (legacyDelay ?? 10.0)
+        self.vodDelaySeconds = ud.object(forKey: "vodDelaySeconds") as? Double ?? 6.0
+        self.preferredStreamQuality = ud.string(forKey: "preferredStreamQuality") ?? StreamQualityPreference.highest.rawValue
+
         self.subtitleOffsetSeconds = ud.object(forKey: "subtitleOffsetSeconds") as? Double ?? 0.0
         self.targetLanguageCode = ud.string(forKey: "targetLanguageCode") ?? TargetLanguage.zhHant.rawValue
         self.modelPreset = ud.string(forKey: "modelPreset") ?? GeminiModelPreset.liveTranslate.rawValue
@@ -121,9 +181,10 @@ final class AppSettings: ObservableObject {
         self.echoTargetLanguage = ud.object(forKey: "echoTargetLanguage") as? Bool ?? false
         self.glossaryText = ud.string(forKey: "glossaryText") ?? """
         # 額外自訂詞庫（一行一條，例如：原文 = 譯名）
-        # 可直接勾選上方 K-pop / VTuber 預設詞庫包
+        # 可直接勾選上方 K-pop 預設詞庫包
         """
-        let savedPresets = ud.stringArray(forKey: "selectedPresetIDs") ?? ["kpop-general"]
+        let validIDs = Set(GlossaryPresets.all.map(\.id))
+        let savedPresets = (ud.stringArray(forKey: "selectedPresetIDs") ?? ["kpop-general"]).filter { validIDs.contains($0) }
         self.selectedPresetIDs = Set(savedPresets)
     }
 

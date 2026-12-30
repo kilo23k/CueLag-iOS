@@ -2,6 +2,7 @@ import AVFoundation
 import Combine
 import CoreMedia
 import Foundation
+import UIKit
 
 enum SessionState: Equatable {
     case idle
@@ -28,6 +29,16 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     @Published var processedSegmentsCount: Int = 0
     @Published var diagnosticLogs: [String] = []
     @Published var isShowingPlayer: Bool = false
+    /// Used by `cuelag://open?url=...` when the target needs the logged-in built-in browser (e.g. Weverse Live).
+    @Published var pendingBrowserURL: String?
+
+    var currentSessionIsLive: Bool {
+        currentSource?.isLive ?? true
+    }
+
+    private var activeSessionDelay: Double {
+        activeSettings?.preferredDelay(isLive: currentSessionIsLive) ?? (currentSessionIsLive ? 10.0 : 6.0)
+    }
 
     let subtitleStore = SubtitleStore()
     private lazy var proxyServer = LocalHLSProxyServer(subtitleStore: subtitleStore)
@@ -78,12 +89,22 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         diagnosticLogs.removeAll()
     }
 
-    /// Live-upgrades generic titles ("YouTube 影片") once the browser DOM finishes loading the real video title.
-    func updateCurrentTitleIfGeneric(_ title: String, forVideoID videoID: String) {
+    /// Live-upgrades generic titles ("YouTube 影片" / "Weverse Live") once the browser DOM finishes loading.
+    func updateCurrentTitleIfGeneric(_ title: String, forPageURL pageURLString: String) {
         guard let src = currentSource,
-              let pageStr = src.pageURL?.absoluteString,
-              StreamSource.extractYouTubeVideoID(from: pageStr) == videoID else { return }
-        let generic = ["YouTube 影片", "YouTube 直播", "YouTube", "自訂 HLS 串流", "自訂影片串流"]
+              let srcPage = src.pageURL?.absoluteString else { return }
+        let sameYouTube: Bool = {
+            if let v1 = StreamSource.extractYouTubeVideoID(from: srcPage),
+               let v2 = StreamSource.extractYouTubeVideoID(from: pageURLString) {
+                return v1 == v2
+            }
+            return false
+        }()
+        let sameWebPage = (URL(string: srcPage)?.host == URL(string: pageURLString)?.host)
+            && (URL(string: srcPage)?.path == URL(string: pageURLString)?.path)
+        guard sameYouTube || sameWebPage else { return }
+
+        let generic = ["YouTube 影片", "YouTube 直播", "YouTube", "Weverse Live", "Weverse", "自訂 HLS 串流", "自訂影片串流"]
         guard generic.contains(src.title), !title.isEmpty, !generic.contains(title) else { return }
         currentSource = StreamSource(
             masterURL: src.masterURL,
@@ -98,6 +119,46 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             referer: src.referer,
             detectedAt: src.detectedAt
         )
+    }
+
+    /// Handles `cuelag://open?url=<encoded>` deep links from iOS Shortcuts / Share Sheet.
+    func handleIncomingSchemeURL(_ schemeURL: URL, settings: AppSettings) {
+        guard (schemeURL.scheme ?? "").lowercased() == "cuelag" else { return }
+        let components = URLComponents(url: schemeURL, resolvingAgainstBaseURL: false)
+        var target = components?.queryItems?.first(where: { $0.name == "url" || $0.name == "u" })?.value ?? ""
+        if target.isEmpty {
+            let abs = schemeURL.absoluteString
+            if let range = abs.range(of: "cuelag://", options: [.caseInsensitive]) {
+                let rest = String(abs[range.upperBound...])
+                if rest.lowercased().hasPrefix("http://") || rest.lowercased().hasPrefix("https://") {
+                    target = rest
+                }
+            }
+        }
+        target = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        log("收到外部快捷連結：\(target.prefix(80))")
+
+        let lower = target.lowercased()
+        let isDirectMedia = lower.contains(".m3u8") || lower.contains("/api/manifest/hls_") || lower.contains(".mp4")
+        let isYouTube = StreamSource.extractYouTubeVideoID(from: target) != nil
+
+        if (isYouTube || isDirectMedia) && settings.hasValidAPIKey {
+            startFromURLInput(
+                rawText: target,
+                cookiesHeader: nil,
+                userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+                settings: settings
+            )
+        } else {
+            // Weverse Live (needs logged-in WKWebView cookies) or API key missing -> open in browser tab
+            isShowingPlayer = false
+            pendingBrowserURL = target
+        }
+    }
+
+    private func setScreenAwake(_ awake: Bool) {
+        UIApplication.shared.isIdleTimerDisabled = awake
     }
 
     func startFromURLInput(
@@ -204,10 +265,12 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         activeSettings = settings
         currentSource = source
         isShowingPlayer = true
+        setScreenAwake(true)
+        let initialDelay = settings.preferredDelay(isLive: source.isLive)
         state = .connecting(source.kind == .hls ? "正在解析 HLS 清單與啟動本機代理…" : "正在啟動一般影片超前音訊擷取…")
         subtitleStore.reset()
         subtitleStore.setSubtitleOffset(settings.subtitleOffsetSeconds)
-        proxyServer.setDelaySeconds(settings.delaySeconds)
+        proxyServer.setDelaySeconds(initialDelay)
 
         cues = []
         activeTranslatedText = ""
@@ -283,6 +346,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         geminiConnected = false
         activeCueID = nil
         state = .idle
+        setScreenAwake(false)
         if dismissPlayer {
             isShowingPlayer = false
         }
@@ -291,7 +355,26 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
     func updateDelay(_ newDelay: Double) {
         proxyServer.setDelaySeconds(newDelay)
-        log("延遲緩衝已更新為 \(Int(newDelay)) 秒")
+        log("延遲緩衝已更新為 \(Int(newDelay)) 秒（\(currentSessionIsLive ? "直播" : "影片")模式）")
+    }
+
+    /// Switches live HLS video quality immediately without interrupting Gemini translation or losing subtitles.
+    func updateStreamQuality(_ quality: StreamQualityPreference) {
+        proxyServer.setQualityPreference(quality)
+        log("直播畫質偏好已切換為：\(quality.displayName)")
+        guard currentSource?.kind == .hls, state == .playing, let baseURL = proxyServer.baseURL else { return }
+        let masterURL = baseURL.appendingPathComponent("master.m3u8")
+        let currentPos = (currentSource?.isLive == false) ? max(0, player?.currentTime().seconds ?? 0) : 0
+        attachAndPlayHLS(localMasterURL: masterURL, initialSeekSeconds: currentPos)
+    }
+
+    /// Hot-reloads Gemini Live with newly selected K-pop glossary packs without stopping video playback.
+    func reloadGeminiWithUpdatedGlossary(settings: AppSettings) {
+        activeSettings = settings
+        guard state == .playing || isShowingPlayer, currentSource != nil else { return }
+        clearPendingTranscriptBuffers()
+        log("套用新詞庫設定（已啟用 \(settings.selectedPresetIDs.count) 個詞庫包），無縫重新連線 Gemini…")
+        connectGemini(settings: settings)
     }
 
     func updateSubtitleOffset(_ newOffset: Double) {
@@ -333,7 +416,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         activeCueID = cue.id
         if let scout = vodScout {
             clearPendingTranscriptBuffers()
-            let lead = activeSettings?.delaySeconds ?? 10.0
+            let lead = activeSessionDelay
             scout.seek(toSeconds: targetSec + lead)
             scout.setRate(1.0)
             scout.resume()
@@ -406,7 +489,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             attachAndPlayHLS(localMasterURL: masterURL, initialSeekSeconds: 0)
             log("已重新對齊 HLS 延遲視窗")
         } else if let scout = vodScout, let viewer = player {
-            let delay = activeSettings?.delaySeconds ?? 10.0
+            let delay = activeSessionDelay
             let targetViewerSec = max(0, scout.currentPlaybackSeconds() - delay)
             let cm = CMTime(seconds: targetViewerSec, preferredTimescale: 600)
             viewer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -461,7 +544,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     primaryAudioPlaylistID: audioPlaylistID,
                     headers: source.headers(for: source.masterURL),
                     poToken: source.poToken,
-                    languageCode: settings.targetLanguageCode
+                    languageCode: settings.targetLanguageCode,
+                    quality: settings.streamQuality
                 )
             } else {
                 audioPlaylistURL = source.masterURL
@@ -472,14 +556,15 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     primaryAudioPlaylistID: 0,
                     headers: source.headers(for: source.masterURL),
                     poToken: source.poToken,
-                    languageCode: settings.targetLanguageCode
+                    languageCode: settings.targetLanguageCode,
+                    quality: settings.streamQuality
                 )
                 log("來源為單一 Media Playlist，直接套用時間平移包裝")
             }
 
             connectGemini(settings: settings)
 
-            let targetDelay = settings.delaySeconds
+            let targetDelay = settings.preferredDelay(isLive: source.isLive)
             state = .buffering(elapsed: 0, target: targetDelay)
 
             var processedSequences = Set<Int>()
@@ -547,7 +632,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                             while !Task.isCancelled {
                                 let viewerSec = player?.currentTime().seconds ?? 0
                                 let audioSec = subtitleStore.elapsedSeconds(for: currentAudioCursorPTS90k)
-                                let desiredLead = (activeSettings?.delaySeconds ?? targetDelay) + 6.0
+                                let desiredLead = activeSessionDelay + 6.0
                                 if !viewerSec.isFinite || audioSec <= viewerSec + desiredLead {
                                     break
                                 }
@@ -590,7 +675,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                             )
 
                             if !playerStarted {
-                                let currentTarget = activeSettings?.delaySeconds ?? targetDelay
+                                let currentTarget = activeSettings?.preferredDelay(isLive: !mediaPlaylist.isEnded) ?? targetDelay
                                 // Require enough translated lead AND at least 3 contiguous playable segments
                                 // inside the delayed window so AVPlayer never hits an immediate buffer underrun!
                                 let proxyHistorySec = proxyServer.bufferedDurationSeconds(playlistID: audioPlaylistID)
@@ -659,6 +744,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         } catch {
             if !Task.isCancelled {
                 log("啟動失敗：\(error.localizedDescription)")
+                setScreenAwake(false)
                 state = .error(error.localizedDescription)
             }
         }
@@ -671,7 +757,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             connectGemini(settings: settings)
 
             let startSec = max(0, source.initialSeekSeconds)
-            let targetDelay = settings.delaySeconds
+            let targetDelay = settings.preferredDelay(isLive: false)
             state = .buffering(elapsed: 0, target: targetDelay)
 
             // Seed SubtitleStore anchor at 0 so elapsed timestamps ALWAYS match the video's true playback clock (even with &t=1285s!)
@@ -706,7 +792,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 let scoutPos = scout.currentPlaybackSeconds()
                 let lead = max(0, scoutPos - startSec)
                 let fallbackWall = Date().timeIntervalSince(waitStart)
-                let currentTarget = activeSettings?.delaySeconds ?? targetDelay
+                let currentTarget = activeSettings?.preferredDelay(isLive: false) ?? targetDelay
 
                 if lead >= currentTarget || fallbackWall >= currentTarget + 4.0 {
                     break
@@ -724,6 +810,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         } catch {
             if !Task.isCancelled {
                 log("一般影片音訊啟動失敗：\(error.localizedDescription)")
+                setScreenAwake(false)
                 state = .error("無法擷取此影片音訊：\(error.localizedDescription)")
             }
         }
@@ -775,7 +862,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
             // 2. Keep Scout Player synced with Viewer Player's play/pause, gentle drift healing & manual scrub re-buffering
             guard let scout = self.vodScout, !self.isRebufferingVODScrub else { return }
-            let targetDelay = self.activeSettings?.delaySeconds ?? 10.0
+            let targetDelay = self.activeSessionDelay
             let scoutSec = scout.currentPlaybackSeconds()
             let actualLead = scoutSec - sec
 
@@ -817,7 +904,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
             let settledSec = viewer.currentTime().seconds
             let anchorSec = (settledSec.isFinite && settledSec >= 0) ? settledSec : targetSec
-            let desiredDelay = self.activeSettings?.delaySeconds ?? targetDelay
+            let desiredDelay = self.activeSessionDelay
 
             viewer.pause()
             self.clearPendingTranscriptBuffers()
@@ -836,7 +923,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 let scoutPos = scout.currentPlaybackSeconds()
                 let lead = max(0, scoutPos - anchorSec)
                 let wall = Date().timeIntervalSince(waitStart)
-                let currentTarget = self.activeSettings?.delaySeconds ?? desiredDelay
+                let currentTarget = self.activeSessionDelay
 
                 if lead >= currentTarget || wall >= currentTarget + 3.5 {
                     break

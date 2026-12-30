@@ -9,7 +9,7 @@ struct SettingsView: View {
     @State private var pastedKeyFeedback: Bool = false
 
     private var appVersionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
         return "版本 \(version)"
     }
 
@@ -112,20 +112,38 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Section 2: Delay & Subtitle Appearance
+    // MARK: - Section 2: Separate Live/VOD Delays, Quality Lock & Subtitle Appearance
 
     private var playbackAppearanceSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("預設延遲緩衝")
+                    Text("直播預設延遲緩衝")
                     Spacer()
-                    Text("\(Int(settings.delaySeconds)) 秒")
+                    Text("\(Int(settings.liveDelaySeconds)) 秒")
                         .foregroundColor(.accentColor)
                         .monospacedDigit()
                 }
-                Slider(value: $settings.delaySeconds, in: 5...25, step: 1)
+                Slider(value: $settings.liveDelaySeconds, in: 5...25, step: 1)
                     .tint(.accentColor)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("一般影片預設延遲緩衝")
+                    Spacer()
+                    Text("\(Int(settings.vodDelaySeconds)) 秒")
+                        .foregroundColor(.accentColor)
+                        .monospacedDigit()
+                }
+                Slider(value: $settings.vodDelaySeconds, in: 5...25, step: 1)
+                    .tint(.accentColor)
+            }
+
+            Picker("直播畫質偏好", selection: $settings.preferredStreamQuality) {
+                ForEach(StreamQualityPreference.allCases) { quality in
+                    Text(quality.displayName).tag(quality.rawValue)
+                }
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -151,46 +169,18 @@ struct SettingsView: View {
             Toggle("顯示原文與譯文雙語字幕", isOn: $settings.showBilingualOverlay)
             Toggle("進入直播頁面自動開啟 CueLag", isOn: $settings.autoTakeoverLive)
         } header: {
-            Text("延遲與字幕外觀")
+            Text("延遲、畫質與字幕外觀")
         } footer: {
-            Text("延遲緩衝越大，字幕與語音對齊越穩定；建議直播使用 8–12 秒，一般影片使用 5–8 秒。")
+            Text("直播與一般影片會分開記住延遲秒數（在播放器內調整也會自動記憶）；建議直播設 8–12 秒、一般影片設 5–8 秒。")
         }
     }
 
-    // MARK: - Section 3: K-pop / VTuber Glossary Packs
+    // MARK: - Section 3: Gender-Separated K-pop Glossary Packs
 
     private var glossarySection: some View {
         Section {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], spacing: 8) {
-                ForEach(GlossaryPresets.all) { preset in
-                    let selected = settings.selectedPresetIDs.contains(preset.id)
-                    Button {
-                        CueLagHaptics.selection()
-                        settings.togglePreset(preset.id)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                .font(.footnote)
-                            Text(preset.name)
-                                .font(.footnote.weight(.medium))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 40)
-                        .padding(.horizontal, 10)
-                        .background(selected ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
-                        .foregroundColor(selected ? .accentColor : .primary)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(selected ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityValue(selected ? "已選取" : "未選取")
-                }
-            }
-            .padding(.vertical, 4)
+            GlossaryCategoryPickerView(settings: settings)
+                .padding(.vertical, 4)
 
             TextEditor(text: $settings.glossaryText)
                 .font(.footnote.monospaced())
@@ -198,7 +188,7 @@ struct SettingsView: View {
                 .accessibilityLabel("自訂詞庫內容")
         } header: {
             HStack {
-                Text("快捷詞庫包與自訂詞庫")
+                Text("K-pop 快捷詞庫包與自訂詞庫")
                 Spacer()
                 if !settings.selectedPresetIDs.isEmpty {
                     Text("已啟用 \(settings.selectedPresetIDs.count) 個")
@@ -207,14 +197,20 @@ struct SettingsView: View {
                 }
             }
         } footer: {
-            Text("勾選團體即可自動套用成員名與粉絲名（例如 NMIXX 的 NSWER），下方可補充額外專有名詞，一行一條。")
+            Text("勾選團體即可自動套用成員名與粉絲名（看直播時也能直接在播放器裡快速切換）；下方可補充額外專有名詞，一行一條。")
         }
     }
 
-    // MARK: - Section 4: Diagnostics & About (Progressive Disclosure)
+    // MARK: - Section 4: Shortcut Guide, Diagnostics & About
 
     private var diagnosticsAndAboutSection: some View {
-        Section("診斷與關於") {
+        Section("快捷方式、診斷與關於") {
+            NavigationLink {
+                ShortcutGuideView()
+            } label: {
+                Label("從 YouTube／Weverse 分享直開教學", systemImage: "square.and.arrow.up.on.square")
+            }
+
             NavigationLink {
                 DiagnosticsLogView()
             } label: {
@@ -238,7 +234,141 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Dedicated Diagnostics Sub-Screen (Keeps Settings Scannable)
+// MARK: - Reusable Gender-Separated K-pop Glossary Grid (Shared by Settings & Player Sheet)
+
+struct GlossaryCategoryPickerView: View {
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            ForEach(GlossaryCategory.allCases) { category in
+                let items = GlossaryPresets.presets(in: category)
+                if !items.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Text(category.rawValue)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.secondary)
+                            let activeInCat = items.filter { settings.selectedPresetIDs.contains($0.id) }.count
+                            if activeInCat > 0 {
+                                Text("\(activeInCat)")
+                                    .font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor.opacity(0.18))
+                                    .foregroundColor(.accentColor)
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 8)], spacing: 8) {
+                            ForEach(items) { preset in
+                                let selected = settings.selectedPresetIDs.contains(preset.id)
+                                Button {
+                                    CueLagHaptics.selection()
+                                    settings.togglePreset(preset.id)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                            .font(.footnote)
+                                        Text(preset.name)
+                                            .font(.footnote.weight(.medium))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.82)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 40)
+                                    .padding(.horizontal, 10)
+                                    .background(selected ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
+                                    .foregroundColor(selected ? .accentColor : .primary)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .stroke(selected ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityValue(selected ? "已選取" : "未選取")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - iOS Share Sheet Shortcut Setup Guide
+
+private struct ShortcutGuideView: View {
+    @State private var copiedScheme: Bool = false
+
+    var body: some View {
+        List {
+            Section {
+                Text("除了複製網址切回 CueLag 點頂部「貼上」條以外，你也可以花 30 秒在蘋果內建的「捷徑」App 加一顆按鈕，以後在原生 YouTube 或 Weverse App 按「分享 → 用 CueLag 開啟」就會直接跳過來播放！")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 4)
+            }
+
+            Section("3 步驟設定蘋果「捷徑」") {
+                stepRow(number: "1", title: "新增捷徑並打開分享選單", detail: "打開 iPhone 內建「捷徑」App → 右上角「+」→ 點底部「i」→ 開啟「在分享表單中顯示」，輸入類型選「URL」。")
+                stepRow(number: "2", title: "加上「編碼 URL」與「打開 URL」", detail: "依序加入動作：①「URL 編碼」（輸入選「捷徑輸入」）→ ②「打開 URL」，網址欄填入下方前綴並緊接插入剛才的「編碼後的 URL」。")
+                stepRow(number: "3", title: "命名為「用 CueLag 開啟」", detail: "完成後，在 YouTube 或 Weverse 點「分享」往下滑就能一鍵直開 CueLag！")
+            }
+
+            Section("URL 前綴（點擊複製）") {
+                HStack {
+                    Text("cuelag://open?url=")
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button {
+                        UIPasteboard.general.string = "cuelag://open?url="
+                        CueLagHaptics.notification(.success)
+                        copiedScheme = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                            copiedScheme = false
+                        }
+                    } label: {
+                        Label(copiedScheme ? "已複製" : "複製", systemImage: copiedScheme ? "checkmark" : "doc.on.doc")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                if let shortcutsURL = URL(string: "shortcuts://") {
+                    Link(destination: shortcutsURL) {
+                        Label("直接打開蘋果「捷徑」App", systemImage: "arrow.up.forward.app")
+                    }
+                }
+            }
+        }
+        .navigationTitle("分享直開捷徑教學")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func stepRow(number: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(number)
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundColor(.white)
+                .frame(width: 24, height: 24)
+                .background(Circle().fill(Color.accentColor))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+// MARK: - Dedicated Diagnostics Sub-Screen
 
 private struct DiagnosticsLogView: View {
     @EnvironmentObject var coordinator: CueLagCoordinator

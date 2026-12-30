@@ -15,6 +15,9 @@ struct CueLagApp: App {
             RootTabView()
                 .environmentObject(settings)
                 .environmentObject(coordinator)
+                .onOpenURL { incomingURL in
+                    coordinator.handleIncomingSchemeURL(incomingURL, settings: settings)
+                }
         }
     }
 
