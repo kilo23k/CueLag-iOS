@@ -1,49 +1,35 @@
-# CueLag for iOS（純手機本機版 · Phase 1 YouTube Live）
+# CueLag for iOS
 
-把 **CueLag（延遲字幕）** 的核心概念完整移植到 iPhone 本機執行——免開電腦、免自架伺服器、零影片轉碼，支援原生全螢幕與 **iOS 子母畫面（PiP）同步字幕**。
+把 **CueLag（延遲同步即時翻譯）** 完整帶上 iPhone 本機執行——免開電腦、免自架伺服器、零影片轉碼，支援 **YouTube 直播**、**YouTube 一般影片** 與 **Weverse Live**，搭配原生全螢幕、**iOS 子母畫面（PiP）同步字幕**與 **iOS 26 Liquid Glass** 介面。
 
-## 核心原理
+## 主要功能（v1.5.3）
 
-1. **內建 `WKWebView` 瀏覽器**：直接瀏覽或貼上 YouTube 直播網址（可登入帳號看會員直播），自動嗅探 iOS 原生 HLS 清單（`streamingData.hlsManifestUrl` / `.m3u8`）。
-2. **雙軌時間平移（CueLag 靈魂）**：
-   - **超前軌（`t = 0`）**：本機抽取最新切片音訊（同時支援 MPEG-TS 與 fMP4/CMAF），轉 16kHz PCM 透過 WebSocket 直連 Google **Gemini Live API**（預設 `gemini-4-live-translate`，支援自訂詞庫與 60 分鐘 `GoAway` 自動無縫重連）。
-   - **延遲軌（`t - D` 秒）**：App 內透過 Apple `Network.framework`（`NWListener`）開啟只綁定 `127.0.0.1` 的本機 HLS 代理，將直播清單往回平移 5–25 秒，同時動態生成附帶精準 `X-TIMESTAMP-MAP=MPEGTS` 的 **Live WebVTT** 字幕軌。
-3. **原生 `AVPlayerViewController` 播放**：影片零重編碼、原生支援子母畫面（PiP）與背景播放、App 內支援雙語字幕條、延遲滑桿微調、即時逐字稿與 `.txt` / `.srt` 匯出。
-
----
-
-## 免 Mac 編譯與安裝步驟（搭配 `iloader`）
-
-### 第一步：建立 GitHub 倉庫並上傳程式碼
-1. 登入 [GitHub](https://github.com/new)，建立一個新倉庫（例如 `CueLag-iOS`，Public 或 Private 皆可）。
-2. 在本機專案資料夾執行（把 `<你的帳號>` 換成你的 GitHub 帳號）：
-   ```powershell
-   cd C:\Users\denny\.gemini\antigravity\scratch\CueLag-iOS
-   git init
-   git branch -M main
-   git add .
-   git commit -m "Initial CueLag iOS Phase 1 (YouTube Live)"
-   git remote add origin https://github.com/<你的帳號>/CueLag-iOS.git
-   git push -u origin main
-   ```
-
-### 第二步：等待雲端免費 Mac 自動打包 `.ipa`
-1. 打開你的 GitHub 倉庫頁 → 點上方 **`Actions`** 分頁。
-2. 你會看到 **`Build CueLag iOS IPA`** 正在自動執行（約 3–5 分鐘）。
-3. 變成綠色打勾 ✅ 後點進去，捲到最下方 **`Artifacts`** → 點擊 **`CueLag-iOS-unsigned`** 下載 zip 並解壓縮，裡面就是 `CueLag-iOS-unsigned.ipa`。
-
-### 第三步：用 `iloader` 裝進 iPhone
-1. 開啟 Windows 上的 **`iloader`**（或傳進手機的 **SideStore / LiveContainer**）。
-2. 選擇 `CueLag-iOS-unsigned.ipa` 簽名安裝到 iPhone。
-3. 第一次開啟若提示「未受信任的開發者」，到 iPhone **設定 → 一般 → VPN 與裝置管理** 信任你的 Apple ID 即可。
-
-### 第四步：在 iPhone 上開始追直播
-1. 打開 **CueLag** → 切到右下角 **「設定」** → 貼上你的 **Gemini API Key**（安全存在本機 Keychain）並設定自訂詞庫。
-2. 切回 **「YouTube 直播」** 分頁，點進任何一場 YouTube 直播（或直接貼上直播連結）。
-3. 底部彈出紅標 **`LIVE`** 卡片 → 點 **「開啟 CueLag 延遲字幕」**。
-4. 等待約 10 秒緩衝（期間就能看到 Gemini 超前翻譯中），緩衝滿即自動同步開播！直接上滑回主畫面就會自動縮進帶同步中文字幕的 PiP 視窗。
+- **雙模式時間平移翻譯**：
+  - **HLS 直播（YouTube Live / Weverse Live）**：App 內透過 Apple `Network.framework`（`NWListener`）開啟本機 `127.0.0.1` HLS 時間平移代理，讓畫面精準延遲 5–25 秒，同時超前抽取音訊直送 Google **Gemini Live API**（預設 `gemini-4-live-translate`）即時口譯，生成對準 `MPEGTS` 時間軸的 Live WebVTT 字幕。
+  - **一般影片（YouTube VOD）**：透過靜音硬體解碼超前軌（`VODAudioTapScout`）超前拉音訊翻譯，支援手動拉進度條自動重建緩衝與飄移修正。
+- **首頁與繼續觀看**：快速貼上網址直開（支援 `PasteButton` 與 `cuelag://open?url=` iOS 捷徑）、YouTube / Weverse 快速入口、自動記錄觀看進度（6 小時內有效簽章串流秒開續播，過期自動走內建瀏覽器無縫重取）。
+- **21 組 K-pop 專屬詞庫包**：內建通用 + 13 組女團 + 7 組男團詞庫（支援播放器內即時熱切換，不需中斷直播）與自訂詞庫。
+- **直播畫質鎖定與微調**：支援 4 段直播畫質鎖定（最高 / 720p / 480p / 自動，即時切換不斷線）、直播與影片獨立延遲秒數、0.2 秒字幕偏移微調、雙語顯示與 `.txt` / `.srt` 逐字稿匯出。
+- **原生 iOS 26 Liquid Glass**：Xcode 26 SDK 編譯，支援懸浮毛玻璃分頁列、Apple Music 風格迷你播放器與內建瀏覽器下滑自動收起底部導覽列。
 
 ---
 
-## 實測回饋 / 除錯技巧
-如果遇到特定 YouTube 直播沒抓到源、字幕偏移或連線中斷，請到 App 的 **「設定 → 診斷日誌 → 複製全部診斷日誌」** 貼給我，就能秒速定位並推送新版自動重編！
+## 直接下載安裝（免編譯）
+
+1. 前往本倉庫右側的 [**Releases**](https://github.com/kilo23k/CueLag-iOS/releases/latest) 下載最新的 `CueLag-iOS-v*.ipa`。
+2. 使用 Windows **`iloader`**（或 **SideStore / AltStore / LiveContainer**）簽名安裝至 iPhone。
+3. 首次安裝若提示「未受信任的開發者」，到 iPhone **設定 → 一般 → VPN 與裝置管理** 信任你的 Apple ID。
+4. 開啟 **CueLag** → 前往 **「設定」** 貼上你的 **Gemini API Key**（加密存於本機 Keychain）即可開始使用。
+
+---
+
+## 自行編譯（GitHub Actions 免 Mac）
+
+- 推送到 `main` 分支會自動透過 `macos-15-intel` + Xcode 26 打包未簽名 IPA，並在 **Actions → Artifacts** 提供下載。
+- 推送 `v*` 標籤（例如 `git tag -a v1.5.3 -m "..." && git push origin v1.5.3`）會自動建立正式 **GitHub Release** 並附上 `CueLag-iOS-v1.5.3.ipa`。
+
+---
+
+## 疑難排解
+
+若遇到特定直播無法偵測串流、字幕偏移或連線中斷，可至 App **「設定 → 診斷日誌 → 複製全部診斷日誌」** 查看詳細事件。
