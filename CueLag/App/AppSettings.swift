@@ -31,8 +31,8 @@ enum GeminiModelPreset: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .liveTranslate: return "Gemini 4 Live Translate（推薦：專攻即時口譯）"
-        case .liveDefault: return "Gemini Live 1（通用即時對話模式）"
+        case .liveTranslate: return "Gemini 4 Live Translate"
+        case .liveDefault: return "Gemini Live 1（通用）"
         case .custom: return "自訂模型 ID"
         }
     }

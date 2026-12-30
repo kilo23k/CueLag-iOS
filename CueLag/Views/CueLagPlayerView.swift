@@ -306,46 +306,43 @@ struct CueLagPlayerView: View {
 
     private var controlBar: some View {
         HStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    controlChip(
-                        title: "延遲 \(Int(currentModeDelay))s",
-                        systemImage: "clock.arrow.circlepath",
-                        isActive: showDelayControls
-                    ) {
-                        CueLagHaptics.selection()
-                        showDelayControls.toggle()
-                    }
-
-                    controlChip(
-                        title: settings.selectedPresetIDs.isEmpty ? "詞庫" : "詞庫 \(settings.selectedPresetIDs.count)",
-                        systemImage: "text.book.closed",
-                        isActive: !settings.selectedPresetIDs.isEmpty
-                    ) {
-                        CueLagHaptics.selection()
-                        showQuickGlossarySheet = true
-                    }
-
-                    controlChip(
-                        title: "雙語",
-                        systemImage: "character.bubble",
-                        isActive: settings.showBilingualOverlay
-                    ) {
-                        CueLagHaptics.selection()
-                        settings.showBilingualOverlay.toggle()
-                    }
-
-                    controlChip(
-                        title: "逐字稿",
-                        systemImage: "list.bullet.rectangle",
-                        isActive: showTranscriptPanel
-                    ) {
-                        CueLagHaptics.selection()
-                        showTranscriptPanel.toggle()
-                    }
-                }
-                .padding(.vertical, 2)
+            controlChip(
+                title: "延遲 \(Int(currentModeDelay))s",
+                systemImage: "clock.arrow.circlepath",
+                isActive: showDelayControls
+            ) {
+                CueLagHaptics.selection()
+                showDelayControls.toggle()
             }
+
+            controlChip(
+                title: settings.selectedPresetIDs.isEmpty ? "詞庫" : "詞庫 \(settings.selectedPresetIDs.count)",
+                systemImage: "text.book.closed",
+                isActive: !settings.selectedPresetIDs.isEmpty
+            ) {
+                CueLagHaptics.selection()
+                showQuickGlossarySheet = true
+            }
+
+            controlChip(
+                title: "雙語",
+                systemImage: "character.bubble",
+                isActive: settings.showBilingualOverlay
+            ) {
+                CueLagHaptics.selection()
+                settings.showBilingualOverlay.toggle()
+            }
+
+            controlChip(
+                title: "逐字稿",
+                systemImage: "list.bullet.rectangle",
+                isActive: showTranscriptPanel
+            ) {
+                CueLagHaptics.selection()
+                showTranscriptPanel.toggle()
+            }
+
+            Spacer(minLength: 2)
 
             if !coordinator.cues.isEmpty {
                 ShareLink(
@@ -353,15 +350,15 @@ struct CueLagPlayerView: View {
                     subject: Text(coordinator.currentSource?.title ?? "CueLag 逐字稿")
                 ) {
                     Image(systemName: "square.and.arrow.up")
-                        .font(.body)
+                        .font(.subheadline.weight(.medium))
                         .foregroundColor(.primary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 36, height: 44)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("分享或匯出逐字稿")
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background(Color(.systemBackground))
     }
@@ -373,24 +370,30 @@ struct CueLagPlayerView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(.footnote.weight(.semibold))
-                .lineLimit(1)
-                .padding(.horizontal, 11)
-                .frame(minHeight: 36)
-                .background(
-                    Capsule()
-                        .fill(isActive ? Color.accentColor.opacity(0.22) : Color(.tertiarySystemFill))
-                )
-                .overlay(
-                    Capsule()
-                        .stroke(isActive ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
-                )
-                .foregroundColor(isActive ? .accentColor : .secondary)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+            .padding(.horizontal, 9)
+            .frame(minHeight: 34)
+            .background(
+                Capsule()
+                    .fill(isActive ? Color.accentColor.opacity(0.22) : Color(.tertiarySystemFill))
+            )
+            .overlay(
+                Capsule()
+                    .stroke(isActive ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
+            )
+            .foregroundColor(isActive ? .accentColor : .secondary)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityValue(isActive ? "已開啟" : "已關閉")
     }
 

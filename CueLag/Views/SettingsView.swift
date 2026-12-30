@@ -108,7 +108,7 @@ struct SettingsView: View {
         } header: {
             Text("Gemini Live 翻譯")
         } footer: {
-            Text("預設使用官方 gemini-4-live-translate 模型，由本機透過 WebSocket 直連 Google，不經過任何第三方伺服器。")
+            Text("推薦使用官方 gemini-4-live-translate（專攻即時口譯），由本機透過 WebSocket 直連 Google，不經過任何第三方伺服器。")
         }
     }
 

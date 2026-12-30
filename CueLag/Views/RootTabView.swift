@@ -6,8 +6,8 @@ struct RootTabView: View {
     @EnvironmentObject var coordinator: CueLagCoordinator
     @State private var selectedTab: Int = 0
 
-    private var isMiniPlayerVisible: Bool {
-        coordinator.state != .idle && !coordinator.isShowingPlayer
+    private var hasActiveSession: Bool {
+        coordinator.state != .idle
     }
 
     var body: some View {
@@ -29,6 +29,7 @@ struct RootTabView: View {
     private var rootTabContainer: some View {
         if #available(iOS 26.1, *) {
             // Native iOS 26 Liquid Glass floating Tab Bar + official Liquid Glass Bottom Accessory mini-player
+            // Keep accessory enabled for the entire active session so presenting fullScreenCover never races teardown!
             TabView(selection: $selectedTab) {
                 Tab("瀏覽", systemImage: "play.tv.fill", value: 0) {
                     YouTubeBrowserView(onOpenSettings: { selectedTab = 2 })
@@ -41,9 +42,8 @@ struct RootTabView: View {
                 }
             }
             .tabBarMinimizeBehavior(.onScrollDown)
-            .tabViewBottomAccessory(isEnabled: isMiniPlayerVisible) {
-                NativeGlassMiniPlayerAccessory()
-                    .environmentObject(coordinator)
+            .tabViewBottomAccessory(isEnabled: hasActiveSession) {
+                NativeGlassMiniPlayerAccessory(coordinator: coordinator)
             }
         } else if #available(iOS 26.0, *) {
             // Native iOS 26.0 Liquid Glass floating Tab Bar + Liquid Glass mini-player inset
@@ -94,11 +94,11 @@ struct RootTabView: View {
 
 @available(iOS 26.1, *)
 private struct NativeGlassMiniPlayerAccessory: View {
-    @EnvironmentObject var coordinator: CueLagCoordinator
+    @ObservedObject var coordinator: CueLagCoordinator
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 CueLagHaptics.impact(.light)
                 coordinator.isShowingPlayer = true
@@ -141,9 +141,18 @@ private struct NativeGlassMiniPlayerAccessory: View {
 
                     Spacer(minLength: 4)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .tint(.primary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                TapGesture().onEnded {
+                    CueLagHaptics.impact(.light)
+                    coordinator.isShowingPlayer = true
+                }
+            )
             .accessibilityLabel("返回 CueLag 播放器")
 
             Button {
@@ -153,13 +162,14 @@ private struct NativeGlassMiniPlayerAccessory: View {
                 Image(systemName: "xmark")
                     .font(.footnote.weight(.semibold))
                     .foregroundColor(.secondary)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 40, height: 40)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .tint(.secondary)
             .accessibilityLabel("結束播放與翻譯")
         }
         .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
