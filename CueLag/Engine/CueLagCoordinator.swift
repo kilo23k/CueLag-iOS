@@ -274,6 +274,17 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             return
         }
 
+        if let weverseInfo = StreamSource.extractWeversePostInfo(from: trimmed), settings.hasValidAPIKey {
+            startFromWeversePost(
+                weverseInfo,
+                pageURL: URL(string: trimmed),
+                initialSeekSeconds: 0,
+                capturedBearerToken: nil,
+                settings: settings
+            )
+            return
+        }
+
         if lower.contains("weverse.io") {
             routeToBrowserWithAutoLaunch(
                 urlString: trimmed,
@@ -321,6 +332,18 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                 rawText: item.urlString,
                 cookiesHeader: nil,
                 userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+                settings: settings
+            )
+            return
+        }
+
+        // 2B. Weverse Live / Replay -> resolve directly via native WeverseStreamResolver (uses WKWebView cookies)
+        if let weverseInfo = StreamSource.extractWeversePostInfo(from: item.urlString), settings.hasValidAPIKey {
+            startFromWeversePost(
+                weverseInfo,
+                pageURL: URL(string: item.urlString),
+                initialSeekSeconds: item.isLive ? 0 : max(0, item.lastPositionSeconds),
+                capturedBearerToken: nil,
                 settings: settings
             )
             return
@@ -404,6 +427,73 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             referer: nil
         )
         startSession(source: src, settings: settings)
+    }
+
+    /// Resolves any Weverse Live (`ONAIR`), Live Replay, or Media post via `WeverseStreamResolver`
+    /// using the shared persistent `WKWebsiteDataStore.default()` login cookies + optional Bearer token.
+    func startFromWeversePost(
+        _ postInfo: WeversePostInfo,
+        pageURL: URL?,
+        initialSeekSeconds: Double = 0,
+        capturedBearerToken: String? = nil,
+        settings: AppSettings
+    ) {
+        stopSession(dismissPlayer: false)
+
+        guard settings.hasValidAPIKey else {
+            state = .error("請先在「設定」分頁填入你的 Gemini API Key。")
+            isShowingPlayer = true
+            return
+        }
+
+        activeSettings = settings
+        isShowingPlayer = true
+        state = .connecting("正在向 Weverse 解析直播串流（\(postInfo.postID)）…")
+        log("使用 Weverse 原生 API 解析：\(postInfo.canonicalURLString)")
+
+        pipelineTask = Task { [weak self] in
+            guard let self else { return }
+            let auth = await WeverseStreamResolver.readAuthFromDefaultWebStore(capturedBearerToken: capturedBearerToken)
+            do {
+                let result = try await WeverseStreamResolver.resolve(
+                    postInfo: postInfo,
+                    pageURL: pageURL,
+                    initialSeekSeconds: initialSeekSeconds,
+                    auth: auth
+                )
+                if Task.isCancelled { return }
+                switch result {
+                case .stream(let resolved):
+                    self.log("Weverse 解析成功：\(resolved.title)（\(resolved.isLive ? "直播 HLS" : (resolved.kind == .hls ? "回放 HLS" : "回放 MP4"))）")
+                    self.startSession(source: resolved, settings: settings)
+                case .youtubeRedirect(let ytID, let ytTitle):
+                    self.log("Weverse 貼文內嵌 YouTube 影片（\(ytID)），自動轉接 YouTube 串流…")
+                    self.routeToBrowserWithAutoLaunch(
+                        urlString: "https://m.youtube.com/watch?v=\(ytID)",
+                        title: ytTitle,
+                        seekSeconds: max(0, initialSeekSeconds),
+                        isLive: false,
+                        settings: settings
+                    )
+                }
+            } catch WeverseResolverError.loginRequired {
+                if !Task.isCancelled {
+                    self.log("Weverse 需要登入帳號，自動轉到內建瀏覽器登入頁…")
+                    self.routeToBrowserWithAutoLaunch(
+                        urlString: pageURL?.absoluteString ?? postInfo.canonicalURLString,
+                        title: "Weverse Live",
+                        seekSeconds: max(0, initialSeekSeconds),
+                        isLive: true,
+                        settings: settings
+                    )
+                }
+            } catch {
+                if !Task.isCancelled {
+                    self.log("Weverse 解析失敗：\(error.localizedDescription)")
+                    self.state = .error("\(error.localizedDescription)\n\n提示：若是會員限定或需登入的直播，請先在「瀏覽」分頁登入 Weverse 後再開啟。")
+                }
+            }
+        }
     }
 
     func startFromYouTubeVideoID(

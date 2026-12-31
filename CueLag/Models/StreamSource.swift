@@ -1,5 +1,15 @@
 import Foundation
 
+struct WeversePostInfo: Equatable {
+    let artist: String
+    let section: String   // "live" or "media"
+    let postID: String    // e.g. "0-107323480", "4-181521628"
+
+    var canonicalURLString: String {
+        "https://weverse.io/\(artist)/\(section)/\(postID)"
+    }
+}
+
 enum StreamKind: String, Equatable {
     case hls
     case directMedia
@@ -58,7 +68,7 @@ struct StreamSource: Equatable, Identifiable {
         return headers
     }
 
-    /// Google Video CDN (googlevideo.com) rejects mismatched youtube.com cookies/headers.
+    /// CDN hosts (googlevideo, Akamai, Naver pstatic) reject or shouldn't receive mismatched site auth cookies.
     func headers(for targetURL: URL) -> [String: String] {
         let host = (targetURL.host ?? "").lowercased()
         if host.contains("googlevideo.com") {
@@ -66,6 +76,13 @@ struct StreamSource: Equatable, Identifiable {
                 "User-Agent": userAgent,
                 "Origin": "https://m.youtube.com",
                 "Referer": "https://m.youtube.com/"
+            ]
+        }
+        if host.contains("akamaized.net") || host.contains("pstatic.net") || host.contains("wevpstatic.net") || host.contains("weverse-live") {
+            return [
+                "User-Agent": userAgent,
+                "Origin": "https://weverse.io",
+                "Referer": "https://weverse.io/"
             ]
         }
         return httpHeaders
@@ -152,6 +169,34 @@ struct StreamSource: Equatable, Identifiable {
             total += num
         }
         return max(0, total)
+    }
+
+    /// Extracts artist, section (`live` / `media`), and post ID from a Weverse URL
+    /// such as `https://weverse.io/lesserafim/live/4-181521628` (ignores tab listing pages like `/live/`).
+    static func extractWeversePostInfo(from rawText: String) -> WeversePostInfo? {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed) ?? URL(string: "https://\(trimmed)"),
+              let host = url.host?.lowercased(),
+              host == "weverse.io" || host.hasSuffix(".weverse.io") else {
+            return nil
+        }
+
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard parts.count >= 3 else { return nil }
+        let artist = parts[0]
+        let section = parts[1].lowercased()
+        let postID = parts[2]
+
+        guard (section == "live" || section == "media"),
+              !artist.isEmpty,
+              !postID.isEmpty,
+              !["all", "new", "recent", "popular", "notice", "replay"].contains(postID.lowercased()),
+              postID.range(of: #"^[A-Za-z0-9_-]{3,}$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+
+        return WeversePostInfo(artist: artist, section: section, postID: postID)
     }
 
     /// Parses YouTube CDN `expire` Unix timestamp from either `?expire=179...` or `/expire/179...`.

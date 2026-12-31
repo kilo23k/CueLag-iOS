@@ -254,6 +254,18 @@ struct YouTubeBrowserView: View {
         let isYouTube = StreamSource.extractYouTubeVideoID(from: raw) != nil
         let isDirectMedia = lower.contains(".m3u8") || lower.contains("/api/manifest/hls_") || lower.contains(".mp4")
 
+        if let wvInfo = StreamSource.extractWeversePostInfo(from: raw), settings.hasValidAPIKey {
+            webController.pauseAndMuteAllVideos()
+            coordinator.startFromWeversePost(
+                wvInfo,
+                pageURL: URL(string: raw),
+                initialSeekSeconds: 0,
+                capturedBearerToken: webController.capturedWeverseBearer,
+                settings: settings
+            )
+            return
+        }
+
         if (isYouTube || isDirectMedia) && settings.hasValidAPIKey {
             Task {
                 let cookies = await webController.currentCookieHeader(forHost: "youtube.com")
@@ -430,15 +442,15 @@ struct YouTubeBrowserView: View {
 
     private var floatingCapsulePill: some View {
         let source = webController.detectedSource
-        let isLive = source?.isLive ?? webController.isOnWeverseLivePage
+        let isLive = source?.isLive ?? (webController.detectedWeversePost?.section == "live")
         let delayForMode = Int(settings.preferredDelay(isLive: isLive))
-        let isWeverseWaitingStream = webController.isOnWeverseLivePage && source == nil
+        let isWeverseResolving = webController.isOnWeverseLivePage && source == nil && webController.isResolvingWeverse
         let ctaTitle: String = {
             if !settings.hasValidAPIKey {
                 return "先填 API Key"
             }
-            if isWeverseWaitingStream {
-                return "按播放後偵測"
+            if isWeverseResolving {
+                return "偵測 Weverse…"
             }
             return "CueLag \(delayForMode)s"
         }()
@@ -454,20 +466,36 @@ struct YouTubeBrowserView: View {
                 } else if let vid = webController.detectedWatchVideoID {
                     CueLagHaptics.impact(.medium)
                     launchByVideoID(vid, title: webController.detectedWatchTitle)
+                } else if let wvPost = webController.detectedWeversePost {
+                    CueLagHaptics.impact(.medium)
+                    webController.pauseAndMuteAllVideos()
+                    coordinator.startFromWeversePost(
+                        wvPost,
+                        pageURL: URL(string: webController.currentURLString),
+                        initialSeekSeconds: 0,
+                        capturedBearerToken: webController.capturedWeverseBearer,
+                        settings: settings
+                    )
                 } else if webController.isOnWeverseLivePage {
                     CueLagHaptics.selection()
                     webController.forceRescan()
                 }
             } label: {
                 HStack(spacing: 7) {
-                    Image(systemName: isLive ? "dot.radiowaves.left.and.right" : "captions.bubble.fill")
-                        .font(.subheadline.weight(.semibold))
+                    if isWeverseResolving {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: isLive ? "dot.radiowaves.left.and.right" : "captions.bubble.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
 
                     Text(ctaTitle)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
 
-                    if isLive && settings.hasValidAPIKey && !isWeverseWaitingStream {
+                    if isLive && settings.hasValidAPIKey && !isWeverseResolving {
                         Text("LIVE")
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 5)
@@ -481,7 +509,7 @@ struct YouTubeBrowserView: View {
                 .frame(minHeight: 44)
                 .background(
                     Capsule()
-                        .fill(!settings.hasValidAPIKey ? Color.orange : (isWeverseWaitingStream ? Color.secondary : Color.accentColor))
+                        .fill(!settings.hasValidAPIKey ? Color.orange : Color.accentColor)
                 )
             }
             .buttonStyle(.plain)
@@ -650,13 +678,16 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     @Published var isTabBarHidden: Bool = false
     @Published var detectedSource: StreamSource?
     @Published var detectedWatchVideoID: String?
+    @Published var detectedWeversePost: WeversePostInfo?
     @Published var isOnWeverseLivePage: Bool = false
+    @Published var isResolvingWeverse: Bool = false
     @Published var detectedWatchTitle: String = "YouTube 影片"
     @Published var capturedPoToken: String?
+    @Published var capturedWeverseBearer: String?
     @Published var pillDismissedForCurrentVideo: Bool = false
 
     var isOnSupportedWatchPage: Bool {
-        detectedWatchVideoID != nil || isOnWeverseLivePage
+        detectedWatchVideoID != nil || detectedWeversePost != nil || isOnWeverseLivePage
     }
 
     weak var webView: WKWebView? {
@@ -671,6 +702,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         }
     }
     private var progressObservation: NSKeyValueObservation?
+    private var weverseResolveTask: Task<Void, Never>?
     private var lastDetectedURLString: String?
     private var lastWatchKey: String?
 
@@ -727,6 +759,9 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     func forceRescan() {
         pillDismissedForCurrentVideo = false
         webView?.evaluateJavaScript("window.__cueLagScan && window.__cueLagScan();", completionHandler: nil)
+        if let post = detectedWeversePost, detectedSource == nil {
+            triggerBackgroundWeverseResolve(postInfo: post, pageURLString: currentURLString)
+        }
     }
 
     func pauseAndMuteAllVideos() {
@@ -755,8 +790,12 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     }
 
     private func resetWatchState() {
+        weverseResolveTask?.cancel()
+        weverseResolveTask = nil
+        isResolvingWeverse = false
         detectedSource = nil
         detectedWatchVideoID = nil
+        detectedWeversePost = nil
         isOnWeverseLivePage = false
         lastDetectedURLString = nil
         lastWatchKey = nil
@@ -765,15 +804,42 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
     private static func isWeverseHost(_ urlString: String) -> Bool {
         guard let host = URL(string: urlString)?.host?.lowercased() else { return false }
-        return host.contains("weverse.io")
+        return host == "weverse.io" || host.hasSuffix(".weverse.io")
     }
 
-    private static func isWeverseLiveURL(_ urlString: String) -> Bool {
-        guard let url = URL(string: urlString),
-              let host = url.host?.lowercased(),
-              host.contains("weverse.io") else { return false }
-        let path = url.path.lowercased()
-        return path.contains("/live/")
+    private func triggerBackgroundWeverseResolve(postInfo: WeversePostInfo, pageURLString: String) {
+        weverseResolveTask?.cancel()
+        isResolvingWeverse = true
+        let bearer = capturedWeverseBearer
+        weverseResolveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.detectedWeversePost == postInfo {
+                    self.isResolvingWeverse = false
+                }
+            }
+            let auth = await WeverseStreamResolver.readAuthFromDefaultWebStore(capturedBearerToken: bearer)
+            do {
+                let result = try await WeverseStreamResolver.resolve(
+                    postInfo: postInfo,
+                    pageURL: URL(string: pageURLString),
+                    initialSeekSeconds: 0,
+                    auth: auth
+                )
+                guard !Task.isCancelled, self.detectedWeversePost == postInfo else { return }
+                switch result {
+                case .stream(let resolved):
+                    self.detectedWatchTitle = resolved.title
+                    self.lastDetectedURLString = resolved.masterURL.absoluteString
+                    self.detectedSource = resolved
+                case .youtubeRedirect(let ytID, let ytTitle):
+                    self.detectedWatchVideoID = ytID
+                    self.detectedWatchTitle = ytTitle
+                }
+            } catch {
+                // Keep pill clickable & let JS sniffer continue listening in parallel
+            }
+        }
     }
 
     // MARK: - WKUIDelegate (Supports Weverse OAuth / Login Popups Inside WKWebView)
@@ -791,6 +857,20 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     }
 
     // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        // Prevent Weverse / YouTube from bouncing out to external custom app schemes (`weverse://`, `youtube://`, `itms-apps://`)
+        if let scheme = navigationAction.request.url?.scheme?.lowercased(),
+           !["http", "https", "about", "blob", "data"].contains(scheme) {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
@@ -838,18 +918,23 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         if let vid = StreamSource.extractYouTubeVideoID(from: pageURLString) {
             let key = "yt:\(vid)"
             if lastWatchKey != key {
+                weverseResolveTask?.cancel()
+                weverseResolveTask = nil
+                isResolvingWeverse = false
                 lastWatchKey = key
                 lastDetectedURLString = nil
                 detectedSource = nil
+                detectedWeversePost = nil
                 pillDismissedForCurrentVideo = false
                 detectedWatchTitle = "YouTube 影片"
             }
             detectedWatchVideoID = vid
             isOnWeverseLivePage = false
             applyTitleIfBetter(pageTitle)
-        } else if Self.isWeverseLiveURL(pageURLString) {
-            let key = "wv:\(URL(string: pageURLString)?.path ?? pageURLString)"
-            if lastWatchKey != key {
+        } else if let wvPost = StreamSource.extractWeversePostInfo(from: pageURLString) {
+            let key = "wv:\(wvPost.artist):\(wvPost.section):\(wvPost.postID)"
+            let isNewPost = (lastWatchKey != key)
+            if isNewPost {
                 lastWatchKey = key
                 lastDetectedURLString = nil
                 detectedSource = nil
@@ -857,10 +942,14 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                 detectedWatchTitle = "Weverse Live"
             }
             detectedWatchVideoID = nil
+            detectedWeversePost = wvPost
             isOnWeverseLivePage = true
             applyTitleIfBetter(pageTitle)
+            if isNewPost {
+                triggerBackgroundWeverseResolve(postInfo: wvPost, pageURLString: pageURLString)
+            }
         } else {
-            if lastWatchKey != nil || detectedSource != nil {
+            if lastWatchKey != nil || detectedSource != nil || detectedWeversePost != nil {
                 resetWatchState()
             }
         }
@@ -895,6 +984,15 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         guard message.name == "cueLagSniffer",
               let dict = message.body as? [String: Any],
               let eventType = dict["type"] as? String else { return }
+
+        if eventType == "weverseAuth", let tok = dict["token"] as? String, !tok.isEmpty {
+            let changed = (capturedWeverseBearer != tok)
+            capturedWeverseBearer = tok
+            if changed, let post = detectedWeversePost, detectedSource == nil {
+                triggerBackgroundWeverseResolve(postInfo: post, pageURLString: currentURLString)
+            }
+            return
+        }
 
         if eventType == "potoken", let tok = dict["token"] as? String, !tok.isEmpty {
             capturedPoToken = tok
@@ -932,6 +1030,8 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             guard isYTWatch || isWeverse else { return }
 
             if let ytVid = StreamSource.extractYouTubeVideoID(from: pageURLString), detectedWatchVideoID != ytVid {
+                updateWatchPageDetection(pageURLString: pageURLString, pageTitle: dict["title"] as? String ?? "")
+            } else if let wvPost = StreamSource.extractWeversePostInfo(from: pageURLString), detectedWeversePost != wvPost {
                 updateWatchPageDetection(pageURLString: pageURLString, pageTitle: dict["title"] as? String ?? "")
             } else if isWeverse && !isOnWeverseLivePage {
                 isOnWeverseLivePage = true
@@ -1017,29 +1117,13 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
     }
 
     /// Injected at document start:
-    /// - Disables ManagedMediaSource/MediaSource so YouTube & Weverse use native iOS HLS / MP4
+    /// - Disables ManagedMediaSource/MediaSource ONLY on YouTube so native HLS/MP4 is served (leaves Weverse untouched)
     /// - On YouTube: strictly ignores homepage/feed muted previews (watch/live/shorts pages only)
-    /// - On Weverse: captures Naver/Prism HLS (.m3u8) live & replay streams + real live title
+    /// - On Weverse: hooks SPA history, parses JSON-encoded `lipPlayback` live manifests + `rmcnmv` VOD keys + Bearer auth + Resource Timing
     static let snifferScript: String = """
     (function() {
         if (window.__cueLagInstalled) return;
         window.__cueLagInstalled = true;
-
-        try {
-            Object.defineProperty(window, 'ManagedMediaSource', { value: undefined, configurable: true });
-        } catch (e) {}
-        try {
-            Object.defineProperty(window, 'MediaSource', { value: undefined, configurable: true });
-        } catch (e) {}
-
-        var lastPageHref = '';
-        var lastReportedTitle = '';
-
-        function post(obj) {
-            try {
-                window.webkit.messageHandlers.cueLagSniffer.postMessage(obj);
-            } catch (e) {}
-        }
 
         function currentHost() {
             try { return (location.hostname || '').toLowerCase(); } catch (e) { return ''; }
@@ -1051,11 +1135,43 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         }
 
         function isWeverseHost() {
-            return currentHost().indexOf('weverse.io') !== -1;
+            var h = currentHost();
+            return h === 'weverse.io' || h.indexOf('.weverse.io') !== -1;
+        }
+
+        // Only disable MSE on YouTube (Weverse Prism/Naver player relies on native/MSE logic as-is)
+        if (isYouTubeHost()) {
+            try {
+                Object.defineProperty(window, 'ManagedMediaSource', { value: undefined, configurable: true });
+            } catch (e) {}
+            try {
+                Object.defineProperty(window, 'MediaSource', { value: undefined, configurable: true });
+            } catch (e) {}
+        }
+
+        var lastPageHref = '';
+        var lastReportedTitle = '';
+
+        function post(obj) {
+            try {
+                window.webkit.messageHandlers.cueLagSniffer.postMessage(obj);
+            } catch (e) {}
+        }
+
+        function isWeversePostPath() {
+            if (!isWeverseHost()) return false;
+            try {
+                var parts = (location.pathname || '').split('/').filter(Boolean);
+                if (parts.length < 3) return false;
+                var sec = parts[1].toLowerCase();
+                var pid = parts[2].toLowerCase();
+                if (sec !== 'live' && sec !== 'media') return false;
+                return pid.length >= 3 && pid !== 'all' && pid !== 'new' && pid !== 'recent' && pid !== 'popular';
+            } catch (e) { return false; }
         }
 
         function isWeverseLivePath() {
-            if (!isWeverseHost()) return false;
+            if (!isWeversePostPath()) return false;
             try { return (location.pathname || '').toLowerCase().indexOf('/live/') !== -1; } catch (e) { return false; }
         }
 
@@ -1075,7 +1191,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
         function isCaptureAllowedPage() {
             if (isYouTubeHost()) return !!currentVideoID();
-            if (isWeverseHost()) return true;
+            if (isWeverseHost()) return isWeversePostPath();
             return false;
         }
 
@@ -1113,7 +1229,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         function reportPageIfChanged() {
             var href = location.href || '';
             var title = bestPageTitle();
-            var interesting = !!(currentVideoID() || isWeverseLivePath());
+            var interesting = !!(currentVideoID() || isWeversePostPath());
             if (href !== lastPageHref || (interesting && title !== lastReportedTitle && title.toLowerCase() !== 'youtube' && title.toLowerCase() !== 'weverse')) {
                 lastPageHref = href;
                 lastReportedTitle = title;
@@ -1133,6 +1249,19 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                 pageUrl: location.href || '',
                 currentTime: typeof currentTime === 'number' ? currentTime : 0
             });
+        }
+
+        function reportWeverseBearer(headerVal) {
+            try {
+                if (!headerVal || typeof headerVal !== 'string') return;
+                if (headerVal.toLowerCase().indexOf('bearer ') === 0) {
+                    var tok = headerVal.slice(7).trim();
+                    if (tok.length > 20 && window.__cueLagWvBearer !== tok) {
+                        window.__cueLagWvBearer = tok;
+                        post({ type: 'weverseAuth', token: tok });
+                    }
+                }
+            } catch (e) {}
         }
 
         function reportPoToken(tok) {
@@ -1167,7 +1296,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             if (!isCaptureAllowedPage()) return;
             var lower = url.toLowerCase();
             if (lower.indexOf('.m3u8') !== -1 || lower.indexOf('/api/manifest/hls_') !== -1) {
-                var isVodHint = lower.indexOf('vod') !== -1 || lower.indexOf('replay') !== -1 || lower.indexOf('/clip/') !== -1;
+                var isVodHint = lower.indexOf('vod') !== -1 || lower.indexOf('replay') !== -1 || lower.indexOf('/clip/') !== -1 || lower.indexOf('weverse-rmcnmv') !== -1;
                 var likelyLive = !isVodHint && (lower.indexOf('live') !== -1 || lower.indexOf('hls_variant') !== -1 || isWeverseLivePath());
                 reportMedia(url, 'hls', likelyLive, title, currentTime);
             } else if (lower.indexOf('googlevideo.com/videoplayback') !== -1 && lower.indexOf('mime=video') !== -1) {
@@ -1180,17 +1309,90 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         function inspectWeverseJSON(obj) {
             try {
                 if (!obj || typeof obj !== 'object') return;
+                // 1. Direct Weverse Live `playInfo` -> `lipPlayback` (JSON-encoded string!) -> media[protocol=HLS].path
+                var lpRaw = obj.lipPlayback || obj.playback;
+                if (lpRaw) {
+                    var lp = (typeof lpRaw === 'string') ? JSON.parse(lpRaw) : lpRaw;
+                    if (lp && Array.isArray(lp.media)) {
+                        var chosen = null;
+                        for (var mi = 0; mi < lp.media.length; mi++) {
+                            var m = lp.media[mi];
+                            if (m && typeof m.path === 'string' && m.path.indexOf('http') === 0) {
+                                var proto = String(m.protocol || '').toUpperCase();
+                                var mid = String(m.mediaId || '').toUpperCase();
+                                if (proto === 'HLS' && mid.indexOf('LLHLS') === -1 && m.path.toLowerCase().indexOf('llhls') === -1) {
+                                    chosen = m.path;
+                                    break;
+                                } else if (!chosen && (proto.indexOf('HLS') !== -1 || m.path.toLowerCase().indexOf('.m3u8') !== -1)) {
+                                    chosen = m.path;
+                                }
+                            }
+                        }
+                        if (chosen) {
+                            reportMedia(chosen, 'hls', true, bestPageTitle(), 0);
+                            return;
+                        }
+                    }
+                }
+
+                // 2. Naver rmcnmv VOD / Replay -> videos.list (MP4) or streams (HLS + keys query params)
+                if (obj.videos && Array.isArray(obj.videos.list) && obj.videos.list.length > 0) {
+                    var bestMp4 = null;
+                    var bestH = -1;
+                    for (var vi = 0; vi < obj.videos.list.length; vi++) {
+                        var vitem = obj.videos.list[vi];
+                        if (vitem && typeof vitem.source === 'string' && vitem.source.indexOf('http') === 0) {
+                            var vh = (vitem.encodingOption && vitem.encodingOption.height) ? vitem.encodingOption.height : 360;
+                            if (vh <= 1080 && vh >= bestH) {
+                                bestH = vh;
+                                bestMp4 = vitem.source;
+                            }
+                        }
+                    }
+                    if (bestMp4) {
+                        reportMedia(bestMp4, 'direct', false, bestPageTitle(), 0);
+                        return;
+                    }
+                }
+                if (Array.isArray(obj.streams)) {
+                    for (var si = 0; si < obj.streams.length; si++) {
+                        var st = obj.streams[si];
+                        if (st && String(st.type || '').toUpperCase() === 'HLS' && typeof st.source === 'string' && st.source.indexOf('http') === 0) {
+                            var hlsUrl = st.source;
+                            if (Array.isArray(st.keys) && st.keys.length > 0) {
+                                var pairs = [];
+                                for (var ki = 0; ki < st.keys.length; ki++) {
+                                    var kv = st.keys[ki];
+                                    if (kv && kv.type === 'param' && kv.name) {
+                                        pairs.push(encodeURIComponent(kv.name) + '=' + encodeURIComponent(kv.value || ''));
+                                    }
+                                }
+                                if (pairs.length > 0) {
+                                    hlsUrl += (hlsUrl.indexOf('?') === -1 ? '?' : '&') + pairs.join('&');
+                                }
+                            }
+                            reportMedia(hlsUrl, 'hls', false, bestPageTitle(), 0);
+                            return;
+                        }
+                    }
+                }
+
+                // 3. Generic deep BFS (including nested JSON strings) up to 1500 nodes
                 var queue = [obj];
                 var seen = 0;
-                while (queue.length > 0 && seen < 120) {
+                while (queue.length > 0 && seen < 1500) {
                     var cur = queue.shift();
                     seen++;
                     if (!cur || typeof cur !== 'object') continue;
                     for (var k in cur) {
                         if (!Object.prototype.hasOwnProperty.call(cur, k)) continue;
                         var v = cur[k];
-                        if (typeof v === 'string' && v.indexOf('http') === 0 && v.toLowerCase().indexOf('.m3u8') !== -1) {
-                            classifyAndReportURL(v, bestPageTitle(), 0);
+                        if (typeof v === 'string') {
+                            if (v.indexOf('http') === 0 && v.toLowerCase().indexOf('.m3u8') !== -1) {
+                                classifyAndReportURL(v, bestPageTitle(), 0);
+                            } else if (v.length > 20 && v.charAt(0) === '{' && (v.indexOf('.m3u8') !== -1 || v.indexOf('HLS') !== -1)) {
+                                try { queue.push(JSON.parse(v)); } catch (e) {}
+                            }
                         } else if (v && typeof v === 'object') {
                             queue.push(v);
                         }
@@ -1258,7 +1460,41 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             document.querySelectorAll('source').forEach(function(s) {
                 if (s.src) classifyAndReportURL(s.src, bestPageTitle(), 0);
             });
+            // On Weverse, also inspect PerformanceResourceTiming for native AVFoundation HLS loads
+            if (isWeverseHost() && window.performance && typeof window.performance.getEntriesByType === 'function') {
+                try {
+                    var entries = window.performance.getEntriesByType('resource');
+                    for (var ei = entries.length - 1; ei >= Math.max(0, entries.length - 40); ei--) {
+                        var name = entries[ei] && entries[ei].name;
+                        if (name && name.toLowerCase().indexOf('.m3u8') !== -1) {
+                            classifyAndReportURL(name, bestPageTitle(), 0);
+                            break;
+                        }
+                    }
+                } catch (e) {}
+            }
         };
+
+        // Hook SPA history transitions so Weverse & YouTube navigation updates instantly
+        try {
+            var origPush = history.pushState;
+            var origReplace = history.replaceState;
+            if (origPush) {
+                history.pushState = function() {
+                    var r = origPush.apply(this, arguments);
+                    setTimeout(reportPageIfChanged, 50);
+                    return r;
+                };
+            }
+            if (origReplace) {
+                history.replaceState = function() {
+                    var r = origReplace.apply(this, arguments);
+                    setTimeout(reportPageIfChanged, 50);
+                    return r;
+                };
+            }
+            window.addEventListener('popstate', function() { setTimeout(reportPageIfChanged, 50); });
+        } catch (e) {}
 
         var origFetch = window.fetch;
         if (origFetch) {
@@ -1266,9 +1502,19 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                 var reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
                 if (reqUrl) classifyAndReportURL(reqUrl, bestPageTitle(), 0);
                 if (init && typeof init.body === 'string') extractPoTokenFromBody(init.body);
+                if (isWeverseHost() && init && init.headers) {
+                    try {
+                        if (typeof init.headers.get === 'function') {
+                            reportWeverseBearer(init.headers.get('Authorization') || init.headers.get('authorization'));
+                        } else if (typeof init.headers === 'object') {
+                            reportWeverseBearer(init.headers.Authorization || init.headers.authorization);
+                        }
+                    } catch (e) {}
+                }
 
                 var p = origFetch.apply(this, arguments);
-                if (reqUrl && (reqUrl.indexOf('/youtubei/v1/player') !== -1 || reqUrl.indexOf('pbj=1') !== -1)) {
+                var lowerReq = (reqUrl || '').toLowerCase();
+                if (lowerReq && (lowerReq.indexOf('/youtubei/v1/player') !== -1 || lowerReq.indexOf('pbj=1') !== -1)) {
                     p.then(function(resp) {
                         try {
                             resp.clone().json().then(function(j) {
@@ -1282,7 +1528,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                             }).catch(function() {});
                         } catch (e) {}
                     }).catch(function() {});
-                } else if (isWeverseHost() && reqUrl && (reqUrl.indexOf('playback') !== -1 || reqUrl.indexOf('live') !== -1 || reqUrl.indexOf('video') !== -1 || reqUrl.indexOf('naver') !== -1)) {
+                } else if (isWeverseHost() && lowerReq && (lowerReq.indexOf('playinfo') !== -1 || lowerReq.indexOf('playback') !== -1 || lowerReq.indexOf('rmcnmv') !== -1 || lowerReq.indexOf('live') !== -1 || lowerReq.indexOf('video') !== -1 || lowerReq.indexOf('naver') !== -1)) {
                     p.then(function(resp) {
                         try {
                             resp.clone().json().then(function(j) {
@@ -1297,14 +1543,22 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
 
         var origOpen = XMLHttpRequest.prototype.open;
         var origSend = XMLHttpRequest.prototype.send;
+        var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
         XMLHttpRequest.prototype.open = function(method, url) {
             this.__cueLagUrl = (typeof url === 'string') ? url : String(url || '');
             classifyAndReportURL(this.__cueLagUrl, bestPageTitle(), 0);
             return origOpen.apply(this, arguments);
         };
+        XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+            if (isWeverseHost() && name && String(name).toLowerCase() === 'authorization') {
+                reportWeverseBearer(value);
+            }
+            return origSetHeader.apply(this, arguments);
+        };
         XMLHttpRequest.prototype.send = function(body) {
             if (typeof body === 'string') extractPoTokenFromBody(body);
-            if (this.__cueLagUrl && (this.__cueLagUrl.indexOf('/youtubei/v1/player') !== -1 || this.__cueLagUrl.indexOf('pbj=1') !== -1)) {
+            var lowerXhr = (this.__cueLagUrl || '').toLowerCase();
+            if (lowerXhr && (lowerXhr.indexOf('/youtubei/v1/player') !== -1 || lowerXhr.indexOf('pbj=1') !== -1)) {
                 this.addEventListener('load', function() {
                     try {
                         var j = JSON.parse(this.responseText);
@@ -1317,7 +1571,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                         }
                     } catch (e) {}
                 });
-            } else if (isWeverseHost() && this.__cueLagUrl && (this.__cueLagUrl.indexOf('playback') !== -1 || this.__cueLagUrl.indexOf('live') !== -1 || this.__cueLagUrl.indexOf('video') !== -1 || this.__cueLagUrl.indexOf('naver') !== -1)) {
+            } else if (isWeverseHost() && lowerXhr && (lowerXhr.indexOf('playinfo') !== -1 || lowerXhr.indexOf('playback') !== -1 || lowerXhr.indexOf('rmcnmv') !== -1 || lowerXhr.indexOf('live') !== -1 || lowerXhr.indexOf('video') !== -1 || lowerXhr.indexOf('naver') !== -1)) {
                 this.addEventListener('load', function() {
                     try {
                         inspectWeverseJSON(JSON.parse(this.responseText));

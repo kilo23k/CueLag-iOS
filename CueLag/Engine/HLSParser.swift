@@ -49,6 +49,21 @@ enum HLSParser {
         text.contains("#EXT-X-STREAM-INF")
     }
 
+    /// Resolves relative HLS URIs against `baseURL` and inherits same-host query auth tokens
+    /// (e.g. Akamai/Weverse `__gda__` or `hdnts`) when the child URI has no query string of its own.
+    private static func resolveHLSURL(_ uriString: String, relativeTo baseURL: URL) -> URL? {
+        guard let resolved = URL(string: uriString, relativeTo: baseURL)?.absoluteURL else {
+            return nil
+        }
+        guard let baseQuery = baseURL.query, !baseQuery.isEmpty,
+              (resolved.query == nil || resolved.query?.isEmpty == true),
+              resolved.host?.lowercased() == baseURL.host?.lowercased() else {
+            return resolved
+        }
+        let abs = resolved.absoluteString
+        return URL(string: "\(abs)?\(baseQuery)") ?? resolved
+    }
+
     static func parseMaster(text: String, baseURL: URL) -> HLSMasterPlaylist {
         let lines = text
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -65,7 +80,7 @@ enum HLSParser {
                 let attrs = parseAttributes(String(line.dropFirst("#EXT-X-MEDIA:".count)))
                 if attrs["TYPE"] == "AUDIO",
                    let uriString = attrs["URI"],
-                   let resolved = URL(string: uriString, relativeTo: baseURL)?.absoluteURL {
+                   let resolved = resolveHLSURL(uriString, relativeTo: baseURL) {
                     let rendition = HLSAudioRendition(
                         groupID: attrs["GROUP-ID"] ?? "audio",
                         name: attrs["NAME"] ?? "Audio",
@@ -82,7 +97,7 @@ enum HLSParser {
                 while nextIdx < lines.count {
                     let candidate = lines[nextIdx].trimmingCharacters(in: .whitespaces)
                     if !candidate.isEmpty && !candidate.hasPrefix("#") {
-                        if let resolved = URL(string: candidate, relativeTo: baseURL)?.absoluteURL {
+                        if let resolved = resolveHLSURL(candidate, relativeTo: baseURL) {
                             let variant = HLSStreamVariant(
                                 bandwidth: Int(attrs["BANDWIDTH"] ?? "") ?? 0,
                                 resolution: attrs["RESOLUTION"],
@@ -140,7 +155,7 @@ enum HLSParser {
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 let attrs = parseAttributes(String(line.dropFirst("#EXT-X-MAP:".count)))
                 if let uriStr = attrs["URI"],
-                   let resolved = URL(string: uriStr, relativeTo: baseURL)?.absoluteURL {
+                   let resolved = resolveHLSURL(uriStr, relativeTo: baseURL) {
                     currentInitMap = resolved
                 }
             } else if line.hasPrefix("#EXT-X-KEY:") {
@@ -157,7 +172,7 @@ enum HLSParser {
                 pendingDuration = Double(durString) ?? 2.0
             } else if !line.hasPrefix("#") {
                 if let dur = pendingDuration,
-                   let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+                   let resolved = resolveHLSURL(line, relativeTo: baseURL) {
                     let seq = mediaSequence + segments.count
                     segments.append(
                         HLSMediaSegment(
@@ -192,7 +207,7 @@ enum HLSParser {
         guard let uriStr = attrs["URI"],
               !uriStr.lowercased().hasPrefix("http://"),
               !uriStr.lowercased().hasPrefix("https://"),
-              let resolved = URL(string: uriStr, relativeTo: baseURL)?.absoluteURL else {
+              let resolved = resolveHLSURL(uriStr, relativeTo: baseURL) else {
             return line
         }
         let pattern = #"URI="[^"]*""#
