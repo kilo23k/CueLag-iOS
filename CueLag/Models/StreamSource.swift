@@ -172,7 +172,8 @@ struct StreamSource: Equatable, Identifiable {
     }
 
     /// Extracts artist, section (`live` / `media`), and post ID from a Weverse URL
-    /// such as `https://weverse.io/lesserafim/live/4-181521628` (ignores tab listing pages like `/live/`).
+    /// such as `https://weverse.io/lesserafim/live/4-181521628`, `/zh-tw/lesserafim/live/4-181521628`,
+    /// or `/lesserafim/media/recommend/4-181521628` (ignores tab listing pages like `/live/`).
     static func extractWeversePostInfo(from rawText: String) -> WeversePostInfo? {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -183,15 +184,25 @@ struct StreamSource: Equatable, Identifiable {
         }
 
         let parts = url.path.split(separator: "/").map(String.init)
-        guard parts.count >= 3 else { return nil }
-        let artist = parts[0]
-        let section = parts[1].lowercased()
-        let postID = parts[2]
+        guard let secIdx = parts.firstIndex(where: {
+            let s = $0.lowercased()
+            return s == "live" || s == "media"
+        }) else {
+            return nil
+        }
 
-        guard (section == "live" || section == "media"),
-              !artist.isEmpty,
-              !postID.isEmpty,
-              !["all", "new", "recent", "popular", "notice", "replay"].contains(postID.lowercased()),
+        let section = parts[secIdx].lowercased()
+        var idIdx = secIdx + 1
+        guard idIdx < parts.count else { return nil }
+        if section == "media" && parts[idIdx].lowercased() == "recommend" && idIdx + 1 < parts.count {
+            idIdx += 1
+        }
+        let postID = parts[idIdx]
+        let artist = secIdx > 0 ? parts[secIdx - 1] : "weverse"
+
+        let ignored = ["all", "new", "recent", "popular", "notice", "replay", "category", "cont", "membership", "jpmembership", "jpmembershipblog", "rehearsal"]
+        guard !postID.isEmpty,
+              !ignored.contains(postID.lowercased()),
               postID.range(of: #"^[A-Za-z0-9_-]{3,}$"#, options: .regularExpression) != nil else {
             return nil
         }

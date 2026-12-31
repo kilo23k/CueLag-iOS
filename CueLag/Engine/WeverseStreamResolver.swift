@@ -39,10 +39,11 @@ enum WeverseResolverError: LocalizedError {
     }
 }
 
-/// Native Swift Weverse Live & VOD/Replay stream resolver using Weverse's signed Web API
-/// (`global.apis.naver.com/weverse/wevweb`) + persistent WKWebView login cookies (`we2_access_token`).
+/// Native Swift Weverse Live & VOD/Replay stream resolver aligned with Weverse Web v3.20.5
+/// (`global.apis.naver.com/wev-web/wevweb` + `HMAC_ACTIVE` + persistent `WKWebsiteDataStore` / `wiw_account` auth).
 enum WeverseStreamResolver {
-    private static let signingKey = "1b9cb6378d959b45714bec49971ade22e6e24e42"
+    private static let gatewayBaseV3 = "https://global.apis.naver.com/wev-web/wevweb"
+    private static let signingKeyV3 = "9451e9ee838bf9180b32fceea9bb68b0427bc6a8"
     private static let appID = "be4d79eb8fc7bd008ee82c8ec4ff6fd4"
     private static let accountAPIBase = "https://accountapi.weverse.io"
     private static let oauthAppSecret = "5419526f1c624b38b10787e5c10b2a7a"
@@ -62,8 +63,18 @@ enum WeverseStreamResolver {
         var deviceID: String
     }
 
+    private static var regionGCC: String {
+        let code = Locale.current.region?.identifier.uppercased() ?? "TW"
+        return code.count == 2 ? code : "TW"
+    }
+
+    private static var timezoneID: String {
+        TimeZone.current.identifier
+    }
+
     /// Reads Weverse OAuth cookies (`we2_access_token`, `we2_refresh_token`, `we2_device_id`)
-    /// directly from the shared persistent `WKWebsiteDataStore.default()` cookie jar.
+    /// directly from the shared persistent `WKWebsiteDataStore.default()` cookie jar,
+    /// preferring any fresher Bearer token captured from `window.wiw_account.sdk.getAccessToken()` / Axios.
     @MainActor
     static func readAuthFromDefaultWebStore(capturedBearerToken: String? = nil) async -> AuthContext {
         let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
@@ -105,33 +116,39 @@ enum WeverseStreamResolver {
         auth initialAuth: AuthContext
     ) async throws -> WeverseResolverResult {
         var auth = initialAuth
-        let canonicalPage = pageURL ?? URL(string: "https://weverse.io/\(postInfo.artist)/\(postInfo.section)/\(postInfo.postID)")
+        let gcc = regionGCC
+        let canonicalPage = pageURL ?? URL(string: postInfo.canonicalURLString)
 
-        // 1. Fetch post metadata (authenticated first when logged in, falling back to /preview for public streams)
+        // 1. Fetch post metadata (authenticated first when logged in, gracefully falling back to /preview for public lives)
         let postJSON: [String: Any]
         if auth.accessToken != nil {
             do {
                 postJSON = try await callWeverseAPI(
-                    endpoint: "/post/v1.0/post-\(postInfo.postID)?fieldSet=postV1",
+                    path: "/post/v1.0/post-\(postInfo.postID)",
+                    params: ["fieldSet": "postV1", "gcc": gcc],
                     auth: &auth
                 )
-            } catch WeverseResolverError.loginRequired {
-                // Token invalid and refresh failed -> try public /preview endpoint before giving up
+            } catch WeverseResolverError.loginRequired, WeverseResolverError.noAccess {
+                // Token invalid or community not joined -> try public /preview endpoint before giving up
                 var anonAuth = AuthContext(accessToken: nil, refreshToken: nil, deviceID: auth.deviceID)
                 postJSON = try await callWeverseAPI(
-                    endpoint: "/post/v1.0/post-\(postInfo.postID)/preview?fieldSet=postV1",
+                    path: "/post/v1.0/post-\(postInfo.postID)/preview",
+                    params: ["fieldSet": "postV1", "gcc": gcc],
                     auth: &anonAuth
                 )
+                auth = anonAuth
             }
         } else {
             postJSON = try await callWeverseAPI(
-                endpoint: "/post/v1.0/post-\(postInfo.postID)/preview?fieldSet=postV1",
+                path: "/post/v1.0/post-\(postInfo.postID)/preview",
+                params: ["fieldSet": "postV1", "gcc": gcc],
                 auth: &auth
             )
         }
 
         let ext = postJSON["extension"] as? [String: Any] ?? [:]
         let mediaInfo = ext["mediaInfo"] as? [String: Any] ?? [:]
+        let communityID = stringID((postJSON["community"] as? [String: Any])?["communityId"])
         let title = firstNonEmpty(
             mediaInfo["title"] as? String,
             postJSON["title"] as? String,
@@ -158,12 +175,14 @@ enum WeverseStreamResolver {
             ?? (videoDict["membershipOnly"] as? Bool)
             ?? false
 
-        // Determine live status identically to yt-dlp's WeverseBaseIE._extract_live_status
+        // Determine live status identically to Weverse 3 / yt-dlp
+        let liveToVod = (videoDict["liveToVod"] as? Bool) ?? false
+        let hasInfraVideo = stringID(videoDict["infraVideoId"])?.isEmpty == false
         let liveStatus: String
         if videoType == "LIVE" {
             switch videoStatus {
             case "ONAIR": liveStatus = "is_live"
-            case "DONE": liveStatus = "post_live"
+            case "DONE": liveStatus = (liveToVod && hasInfraVideo) ? "vod" : "post_live"
             case "STANDBY", "DELAY": liveStatus = "is_upcoming"
             default: liveStatus = "is_live"
             }
@@ -179,13 +198,23 @@ enum WeverseStreamResolver {
             throw WeverseResolverError.postLiveProcessing
         }
 
-        // 2A. Real-time ON-AIR Weverse Live -> /video/v1.3/lives/{videoId}/playInfo -> lipPlayback -> HLS path
+        // 2A. Real-time ON-AIR Weverse Live -> /video/v1.3/lives/{videoId}/playInfo (with communityId + gcc!)
         if liveStatus == "is_live" {
             guard let apiVideoID, !apiVideoID.isEmpty else {
                 throw WeverseResolverError.noPlayableStream("缺少直播 videoId")
             }
+            var liveParams: [String: String] = [
+                "gcc": gcc,
+                "preview.format": "json",
+                "preview.version": "v2"
+            ]
+            if let communityID {
+                liveParams["communityId"] = communityID
+            }
+
             let playInfo = try await callWeverseAPI(
-                endpoint: "/video/v1.3/lives/\(apiVideoID)/playInfo?preview.format=json&preview.version=v2",
+                path: "/video/v1.3/lives/\(apiVideoID)/playInfo",
+                params: liveParams,
                 auth: &auth
             )
 
@@ -208,18 +237,38 @@ enum WeverseStreamResolver {
             return .stream(source)
         }
 
-        // 2B. Weverse Live Replay / VOD -> inKey -> Naver rmcnmv/vod/play/v2.0
+        // 2B. Weverse Live Replay / VOD -> v1.2 (or v1.1) inKey -> Naver rmcnmv/vod/play/v2.0
         guard let apiVideoID, !apiVideoID.isEmpty,
               let infraVideoID = stringID(videoDict["infraVideoId"]), !infraVideoID.isEmpty else {
             throw WeverseResolverError.noPlayableStream("缺少回放影片識別碼")
         }
 
-        let inKeyResp = try await callWeverseAPI(
-            endpoint: "/video/v1.1/vod/\(apiVideoID)/inKey?preview=false",
-            postBody: Data("{}".utf8),
-            auth: &auth
-        )
-        guard let inKey = inKeyResp["inKey"] as? String, !inKey.isEmpty else {
+        var inKeyParams: [String: String] = ["gcc": gcc]
+        if let communityID {
+            inKeyParams["communityId"] = communityID
+        }
+
+        let inKeyResp: [String: Any]
+        do {
+            inKeyResp = try await callWeverseAPI(
+                path: "/video/v1.2/vod/\(apiVideoID)/inKey",
+                params: inKeyParams,
+                postBody: Data("{}".utf8),
+                auth: &auth
+            )
+        } catch {
+            inKeyResp = try await callWeverseAPI(
+                path: "/video/v1.1/vod/\(apiVideoID)/inKey",
+                params: ["preview": "false"],
+                postBody: Data("{}".utf8),
+                auth: &auth
+            )
+        }
+
+        guard let inKey = firstNonEmpty(
+            inKeyResp["inKey"] as? String,
+            inKeyResp["previewInKey"] as? String
+        ) else {
             throw WeverseResolverError.noPlayableStream("無法取得回放播放金鑰 (inKey)")
         }
 
@@ -273,21 +322,36 @@ enum WeverseStreamResolver {
         throw WeverseResolverError.noPlayableStream("回放清單無可用畫質格式")
     }
 
-    // MARK: - Weverse Signed API Client (HMAC-SHA1)
+    // MARK: - Weverse Web v3.20.5 Signed API Client (HMAC-SHA1, Alphabetically Sorted Query)
 
     private static func callWeverseAPI(
-        endpoint: String,
+        path: String,
+        params: [String: String] = [:],
         postBody: Data? = nil,
         auth: inout AuthContext
     ) async throws -> [String: Any] {
-        let sep = endpoint.contains("?") ? "&" : "?"
-        let apiPath = "\(endpoint)\(sep)appId=\(appID)&language=en&os=WEB&platform=WEB&wpf=pc"
+        var merged: [String: String] = [
+            "appId": appID,
+            "language": "en",
+            "os": "WEB",
+            "platform": "WEB",
+            "wpf": "pc"
+        ]
+        for (k, v) in params {
+            merged[k] = v
+        }
+
+        let sortedQuery = merged
+            .sorted { $0.key < $1.key }
+            .map { "\(percentEncodeQueryValue($0.key))=\(percentEncodeQueryValue($0.value))" }
+            .joined(separator: "&")
+        let apiPath = "\(path)?\(sortedQuery)"
 
         for attempt in 0..<2 {
             let wmsgpad = Int64(Date().timeIntervalSince1970 * 1000.0)
             let wmd = computeWMD(apiPath: apiPath, wmsgpad: wmsgpad)
             let encodedWMD = percentEncodeQueryValue(wmd)
-            let fullURLString = "https://global.apis.naver.com/weverse/wevweb\(apiPath)&wmsgpad=\(wmsgpad)&wmd=\(encodedWMD)"
+            let fullURLString = "\(gatewayBaseV3)\(apiPath)&wmd=\(encodedWMD)&wmsgpad=\(wmsgpad)"
 
             guard let url = URL(string: fullURLString) else {
                 throw WeverseResolverError.invalidURL
@@ -301,6 +365,7 @@ enum WeverseStreamResolver {
             req.setValue("https://weverse.io/", forHTTPHeaderField: "Referer")
             req.setValue(webUserAgent, forHTTPHeaderField: "User-Agent")
             req.setValue(auth.deviceID, forHTTPHeaderField: "WEV-device-Id")
+            req.setValue(timezoneID, forHTTPHeaderField: "WEV-timezone-id")
             if let token = auth.accessToken, !token.isEmpty {
                 req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
@@ -418,51 +483,49 @@ enum WeverseStreamResolver {
 
     // MARK: - Playback JSON Extractors
 
-    /// Extracts HLS `.m3u8` URL from Weverse live `playInfo` (`lipPlayback` JSON string or dictionary).
+    /// Extracts HLS `.m3u8` URL from Weverse live `playInfo` (`lipPlayback`, `playback`, or `previewPlayback`).
     static func extractLiveHLSURL(from playInfo: [String: Any]) -> URL? {
-        var playbackDict: [String: Any]?
-        if let rawStr = playInfo["lipPlayback"] as? String,
-           let rawData = rawStr.data(using: .utf8),
-           let parsed = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
-            playbackDict = parsed
-        } else if let nested = playInfo["lipPlayback"] as? [String: Any] {
-            playbackDict = nested
-        } else if let nested = playInfo["playback"] as? [String: Any] {
-            playbackDict = nested
-        } else if let rawStr = playInfo["playback"] as? String,
-                  let rawData = rawStr.data(using: .utf8),
-                  let parsed = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
-            playbackDict = parsed
-        }
+        let root = (playInfo["data"] as? [String: Any]) ?? playInfo
+        for field in ["lipPlayback", "playback", "previewPlayback"] {
+            guard let raw = root[field] else { continue }
+            var playbackDict: [String: Any]?
+            if let rawStr = raw as? String,
+               let rawData = rawStr.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
+                playbackDict = parsed
+            } else if let nested = raw as? [String: Any] {
+                playbackDict = nested
+            }
 
-        if let mediaList = playbackDict?["media"] as? [[String: Any]] {
-            // 1. Prefer standard HLS (protocol == "HLS" and not LL-HLS) for rock-solid LocalHLSProxyServer shifting
-            var standardHLS: [URL] = []
-            var fallbackHLS: [URL] = []
+            if let mediaList = playbackDict?["media"] as? [[String: Any]] {
+                var standardHLS: [URL] = []
+                var lowLatencyHLS: [URL] = []
 
-            for item in mediaList {
-                let proto = (item["protocol"] as? String ?? "").uppercased()
-                let mediaID = (item["mediaId"] as? String ?? "").uppercased()
-                guard let pathStr = item["path"] as? String, let url = URL(string: pathStr) else { continue }
-                if proto == "HLS" {
-                    if mediaID.contains("LLHLS") || pathStr.lowercased().contains("llhls") {
-                        fallbackHLS.append(url)
-                    } else {
-                        standardHLS.append(url)
+                for item in mediaList {
+                    let proto = (item["protocol"] as? String ?? "").uppercased()
+                    let mediaID = (item["mediaId"] as? String ?? "").uppercased()
+                    let latency = (item["latency"] as? String ?? "").lowercased()
+                    guard let pathStr = item["path"] as? String, let url = URL(string: pathStr) else { continue }
+                    if proto == "HLS" {
+                        if latency == "lowlatency" || mediaID.contains("LLHLS") || pathStr.lowercased().contains("llhls") {
+                            lowLatencyHLS.append(url)
+                        } else {
+                            standardHLS.append(url)
+                        }
+                    } else if proto.contains("HLS") || pathStr.lowercased().contains(".m3u8") {
+                        lowLatencyHLS.append(url)
                     }
-                } else if proto.contains("HLS") || pathStr.lowercased().contains(".m3u8") {
-                    fallbackHLS.append(url)
+                }
+                if let best = standardHLS.first ?? lowLatencyHLS.first {
+                    return best
                 }
             }
-            if let best = standardHLS.first ?? fallbackHLS.first {
-                return best
+
+            if let dict = playbackDict, let found = findFirstM3U8URL(in: dict) {
+                return found
             }
         }
 
-        // Deep fallback scan for any `.m3u8` URL in playInfo/playback
-        if let dict = playbackDict, let found = findFirstM3U8URL(in: dict) {
-            return found
-        }
         return findFirstM3U8URL(in: playInfo)
     }
 
@@ -478,7 +541,6 @@ enum WeverseStreamResolver {
             candidates.append((url, height))
         }
         guard !candidates.isEmpty else { return nil }
-        // Cap at 1080p for fast mobile buffering while preserving crisp quality
         let capped = candidates.filter { $0.height <= 1080 }
         let pool = capped.isEmpty ? candidates : capped
         return pool.max(by: { $0.height < $1.height })?.url
@@ -542,7 +604,7 @@ enum WeverseStreamResolver {
     private static func computeWMD(apiPath: String, wmsgpad: Int64) -> String {
         let prefix255 = String(apiPath.prefix(255))
         let payload = "\(prefix255)\(wmsgpad)"
-        let key = SymmetricKey(data: Data(signingKey.utf8))
+        let key = SymmetricKey(data: Data(signingKeyV3.utf8))
         let mac = HMAC<Insecure.SHA1>.authenticationCode(for: Data(payload.utf8), using: key)
         return Data(mac).base64EncodedString()
     }
