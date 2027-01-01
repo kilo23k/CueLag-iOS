@@ -1,6 +1,68 @@
 import AVFoundation
+import CommonCrypto
 import CoreMedia
 import Foundation
+
+/// RFC 8216 AES-128-CBC HLS segment decryptor (used by Weverse Live `live-aes` streams).
+enum HLSAES128Decryptor {
+    static func decrypt(data: Data, key: Data, ivHex: String?, sequence: Int) throws -> Data {
+        guard key.count == kCCKeySizeAES128 else {
+            throw AudioExtractorError.readerFailed("AES-128 金鑰長度異常（\(key.count) bytes）")
+        }
+        let iv = buildIV(ivHex: ivHex, sequence: sequence)
+        var outLength = 0
+        var outData = Data(count: data.count + kCCBlockSizeAES128)
+        let outCapacity = outData.count
+
+        let status: CCCryptorStatus = outData.withUnsafeMutableBytes { outBytes in
+            data.withUnsafeBytes { inBytes in
+                key.withUnsafeBytes { keyBytes in
+                    iv.withUnsafeBytes { ivBytes in
+                        CCCrypt(
+                            CCOperation(kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            keyBytes.baseAddress, kCCKeySizeAES128,
+                            ivBytes.baseAddress,
+                            inBytes.baseAddress, data.count,
+                            outBytes.baseAddress, outCapacity,
+                            &outLength
+                        )
+                    }
+                }
+            }
+        }
+
+        guard status == kCCSuccess, outLength > 0 else {
+            throw AudioExtractorError.readerFailed("AES-128 解密失敗（CCCrypt status=\(status)）")
+        }
+        outData.count = outLength
+        return outData
+    }
+
+    private static func buildIV(ivHex: String?, sequence: Int) -> Data {
+        if let hex = ivHex, !hex.isEmpty {
+            let padded = hex.count < 32 ? String(repeating: "0", count: 32 - hex.count) + hex : String(hex.suffix(32))
+            var bytes = [UInt8]()
+            bytes.reserveCapacity(16)
+            var idx = padded.startIndex
+            for _ in 0..<16 {
+                let next = padded.index(idx, offsetBy: 2)
+                let byte = UInt8(padded[idx..<next], radix: 16) ?? 0
+                bytes.append(byte)
+                idx = next
+            }
+            return Data(bytes)
+        }
+        // RFC 8216 Section 5.2: default IV is 16-byte big-endian media sequence number
+        var iv = Data(count: 16)
+        var bigEndianSeq = UInt64(max(0, sequence)).bigEndian
+        withUnsafeBytes(of: &bigEndianSeq) { seqBytes in
+            iv.replaceSubrange(8..<16, with: seqBytes)
+        }
+        return iv
+    }
+}
 
 struct DecodedAudioSegment {
     let pcm16kMonoData: Data

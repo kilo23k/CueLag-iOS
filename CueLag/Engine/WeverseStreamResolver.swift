@@ -230,7 +230,8 @@ enum WeverseStreamResolver {
                 isLive: true,
                 initialSeekSeconds: 0,
                 poToken: nil,
-                cookiesHeader: nil,
+                authToken: auth.accessToken,
+                cookiesHeader: auth.accessToken.map { "we2_access_token=\($0)" },
                 userAgent: webUserAgent,
                 referer: "https://weverse.io/"
             )
@@ -307,7 +308,8 @@ enum WeverseStreamResolver {
                 isLive: false,
                 initialSeekSeconds: max(0, initialSeekSeconds),
                 poToken: nil,
-                cookiesHeader: nil,
+                authToken: auth.accessToken,
+                cookiesHeader: auth.accessToken.map { "we2_access_token=\($0)" },
                 userAgent: webUserAgent,
                 referer: "https://weverse.io/"
             )

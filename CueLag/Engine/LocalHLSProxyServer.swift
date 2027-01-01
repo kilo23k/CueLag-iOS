@@ -12,6 +12,11 @@ final class LocalHLSProxyServer {
     private var masterPlaylistContent: String = ""
     private var upstreamPlaylists: [Int: URL] = [:]
     private var upstreamHeaders: [String: String] = [:]
+    private var keyAuthHeaders: [String: String] = [:]
+    private var keyProxyIDs: [URL: String] = [:]
+    private var keyProxyURLs: [String: URL] = [:]
+    private var cachedKeyBytes: [String: Data] = [:]
+    private var loggedServedKeys: Set<String> = []
     private var segmentHistory: [Int: [HLSMediaSegment]] = [:]
     private var targetDurations: [Int: Int] = [:]
     private var playlistVersions: [Int: Int] = [:]
@@ -123,6 +128,11 @@ final class LocalHLSProxyServer {
         storedMasterPlaylist = nil
         storedSingleMediaURL = nil
         upstreamPlaylists.removeAll()
+        keyAuthHeaders.removeAll()
+        keyProxyIDs.removeAll()
+        keyProxyURLs.removeAll()
+        cachedKeyBytes.removeAll()
+        loggedServedKeys.removeAll()
         segmentHistory.removeAll()
         targetDurations.removeAll()
         playlistVersions.removeAll()
@@ -140,6 +150,7 @@ final class LocalHLSProxyServer {
         singleMediaURL: URL?,
         primaryAudioPlaylistID: Int,
         headers: [String: String],
+        keyAuthHeaders: [String: String] = [:],
         poToken: String? = nil,
         languageCode: String,
         quality: StreamQualityPreference = .highest
@@ -148,6 +159,7 @@ final class LocalHLSProxyServer {
         defer { stateLock.unlock() }
 
         upstreamHeaders = headers
+        self.keyAuthHeaders = keyAuthHeaders
         self.poToken = poToken
         storedMasterPlaylist = masterPlaylist
         storedSingleMediaURL = singleMediaURL
@@ -155,6 +167,10 @@ final class LocalHLSProxyServer {
         qualityPreference = quality
 
         upstreamPlaylists.removeAll()
+        keyProxyIDs.removeAll()
+        keyProxyURLs.removeAll()
+        cachedKeyBytes.removeAll()
+        loggedServedKeys.removeAll()
         segmentHistory.removeAll()
         targetDurations.removeAll()
         playlistVersions.removeAll()
@@ -180,6 +196,67 @@ final class LocalHLSProxyServer {
         }
 
         rebuildMasterPlaylistContentLocked()
+    }
+
+    /// Pre-seeds an authenticated 16-byte AES-128 key fetched by the ahead-of-playback pipeline
+    /// so AVPlayer receives it immediately from local loopback cache with zero extra auth latency.
+    func seedDecryptionKey(uri: URL, data: Data) {
+        stateLock.lock()
+        let id = proxyKeyIDLocked(for: uri)
+        cachedKeyBytes[id] = data
+        stateLock.unlock()
+    }
+
+    private func proxyKeyIDLocked(for uri: URL) -> String {
+        if let existing = keyProxyIDs[uri] {
+            return existing
+        }
+        let id = "key_\(keyProxyIDs.count)"
+        keyProxyIDs[uri] = id
+        keyProxyURLs[id] = uri
+        return id
+    }
+
+    private func resolveDecryptionKey(keyID: String) async -> Data? {
+        stateLock.lock()
+        if let cached = cachedKeyBytes[keyID] {
+            let firstServe = !loggedServedKeys.contains(keyID)
+            if firstServe { loggedServedKeys.insert(keyID) }
+            stateLock.unlock()
+            if firstServe {
+                onProxyLog?("本機代理已交付 AES-128 金鑰（/\(keyID)，16 bytes）給 AVPlayer")
+            }
+            return cached
+        }
+        let upstreamURL = keyProxyURLs[keyID]
+        let authHdrs = keyAuthHeaders.isEmpty ? upstreamHeaders : keyAuthHeaders
+        stateLock.unlock()
+
+        guard let upstreamURL else { return nil }
+        var req = URLRequest(url: upstreamURL)
+        for (k, v) in authHdrs {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { return nil }
+            guard (200..<300).contains(http.statusCode), data.count == 16 else {
+                onProxyLog?("本機代理取得 AES 金鑰失敗（HTTP \(http.statusCode)，\(data.count) bytes）")
+                return nil
+            }
+            stateLock.lock()
+            cachedKeyBytes[keyID] = data
+            let firstServe = !loggedServedKeys.contains(keyID)
+            if firstServe { loggedServedKeys.insert(keyID) }
+            stateLock.unlock()
+            if firstServe {
+                onProxyLog?("本機代理已驗證並快取 AES-128 金鑰（/\(keyID)，16 bytes）")
+            }
+            return data
+        } catch {
+            onProxyLog?("本機代理取得 AES 金鑰例外：\(error.localizedDescription)")
+            return nil
+        }
     }
 
     func setQualityPreference(_ quality: StreamQualityPreference) {
@@ -488,6 +565,22 @@ final class LocalHLSProxyServer {
             }
         }
 
+        if pathOnly.hasPrefix("/key/") {
+            let keyID = String(pathOnly.dropFirst("/key/".count))
+            if let keyData = await resolveDecryptionKey(keyID: keyID) {
+                sendResponse(
+                    connection: connection,
+                    status: "200 OK",
+                    contentType: "application/octet-stream",
+                    body: keyData,
+                    headOnly: method == "HEAD"
+                )
+                return
+            }
+            sendResponse(connection: connection, status: "502 Bad Gateway", contentType: "text/plain", body: Data("Key Fetch Failed".utf8))
+            return
+        }
+
         if pathOnly.hasPrefix("/playlist/") && pathOnly.hasSuffix(".m3u8") {
             let stripped = pathOnly
                 .replacingOccurrences(of: "/playlist/", with: "")
@@ -660,9 +753,20 @@ final class LocalHLSProxyServer {
             if seg.hasDiscontinuity {
                 lines.append("#EXT-X-DISCONTINUITY")
             }
-            if let key = seg.keyLine, key != lastKeyLine {
-                lines.append(key)
-                lastKeyLine = key
+            if let rawKey = seg.keyLine {
+                let effectiveKeyLine: String
+                if let encKey = seg.encryptionKey, encKey.method.uppercased() == "AES-128" {
+                    stateLock.lock()
+                    let keyID = proxyKeyIDLocked(for: encKey.uri)
+                    stateLock.unlock()
+                    effectiveKeyLine = replaceURI(in: rawKey, with: "/key/\(keyID)")
+                } else {
+                    effectiveKeyLine = rawKey
+                }
+                if effectiveKeyLine != lastKeyLine {
+                    lines.append(effectiveKeyLine)
+                    lastKeyLine = effectiveKeyLine
+                }
             }
             if let mapURI = seg.initMapURI, mapURI != lastMapURI {
                 let resolvedMap = applyingPoTokenIfNeeded(to: mapURI, token: token)

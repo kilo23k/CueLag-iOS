@@ -24,6 +24,7 @@ struct StreamSource: Equatable, Identifiable {
     let isLive: Bool
     let initialSeekSeconds: Double
     let poToken: String?
+    let authToken: String?
     let cookiesHeader: String?
     let userAgent: String
     let referer: String?
@@ -37,6 +38,7 @@ struct StreamSource: Equatable, Identifiable {
         isLive: Bool = true,
         initialSeekSeconds: Double = 0,
         poToken: String? = nil,
+        authToken: String? = nil,
         cookiesHeader: String?,
         userAgent: String,
         referer: String?,
@@ -49,18 +51,38 @@ struct StreamSource: Equatable, Identifiable {
         self.isLive = isLive
         self.initialSeekSeconds = initialSeekSeconds
         self.poToken = poToken
+        self.authToken = authToken
         self.cookiesHeader = cookiesHeader
         self.userAgent = userAgent
         self.referer = referer
         self.detectedAt = detectedAt
     }
 
+    /// Returns explicit Bearer token, or falls back to `we2_access_token` inside `cookiesHeader` for Weverse.
+    var effectiveAuthToken: String? {
+        if let authToken, !authToken.isEmpty { return authToken }
+        guard let cookiesHeader, !cookiesHeader.isEmpty else { return nil }
+        for part in cookiesHeader.split(separator: ";") {
+            let trimmed = part.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("we2_access_token=") {
+                let val = String(trimmed.dropFirst("we2_access_token=".count)).trimmingCharacters(in: .whitespaces)
+                if !val.isEmpty { return val }
+            }
+        }
+        return nil
+    }
+
     var httpHeaders: [String: String] {
         var headers: [String: String] = [
             "User-Agent": userAgent
         ]
+        if let tok = effectiveAuthToken {
+            headers["Authorization"] = "Bearer \(tok)"
+        }
         if let cookiesHeader, !cookiesHeader.isEmpty {
             headers["Cookie"] = cookiesHeader
+        } else if let tok = effectiveAuthToken {
+            headers["Cookie"] = "we2_access_token=\(tok)"
         }
         if let referer, !referer.isEmpty {
             headers["Referer"] = referer
@@ -68,7 +90,8 @@ struct StreamSource: Equatable, Identifiable {
         return headers
     }
 
-    /// CDN hosts (googlevideo, Akamai, Naver pstatic) reject or shouldn't receive mismatched site auth cookies.
+    /// CDN hosts (googlevideo, Akamai, Naver pstatic) reject or shouldn't receive mismatched site auth cookies,
+    /// while Weverse's own API hosts (`video-api.weverse.io` for AES-128 live keys) require Bearer + Cookie auth.
     func headers(for targetURL: URL) -> [String: String] {
         let host = (targetURL.host ?? "").lowercased()
         if host.contains("googlevideo.com") {
@@ -84,6 +107,22 @@ struct StreamSource: Equatable, Identifiable {
                 "Origin": "https://weverse.io",
                 "Referer": "https://weverse.io/"
             ]
+        }
+        if host == "weverse.io" || host.hasSuffix(".weverse.io") {
+            var h: [String: String] = [
+                "User-Agent": userAgent,
+                "Origin": "https://weverse.io",
+                "Referer": "https://weverse.io/"
+            ]
+            if let tok = effectiveAuthToken {
+                h["Authorization"] = "Bearer \(tok)"
+            }
+            if let cookiesHeader, !cookiesHeader.isEmpty {
+                h["Cookie"] = cookiesHeader
+            } else if let tok = effectiveAuthToken {
+                h["Cookie"] = "we2_access_token=\(tok)"
+            }
+            return h
         }
         return httpHeaders
     }

@@ -1046,6 +1046,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                 isLive: src.isLive,
                 initialSeekSeconds: src.initialSeekSeconds,
                 poToken: src.poToken,
+                authToken: src.authToken,
                 cookiesHeader: src.cookiesHeader,
                 userAgent: src.userAgent,
                 referer: src.referer
@@ -1066,6 +1067,21 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
         if eventType == "weverseAuth", let tok = dict["token"] as? String, !tok.isEmpty {
             let changed = (capturedWeverseBearer != tok)
             capturedWeverseBearer = tok
+            if let existing = detectedSource, existing.authToken == nil, isOnWeverseLivePage {
+                detectedSource = StreamSource(
+                    masterURL: existing.masterURL,
+                    pageURL: existing.pageURL,
+                    title: existing.title,
+                    kind: existing.kind,
+                    isLive: existing.isLive,
+                    initialSeekSeconds: existing.initialSeekSeconds,
+                    poToken: existing.poToken,
+                    authToken: tok,
+                    cookiesHeader: existing.cookiesHeader,
+                    userAgent: existing.userAgent,
+                    referer: existing.referer
+                )
+            }
             if changed, let post = detectedWeversePost, detectedSource == nil {
                 triggerBackgroundWeverseResolve(postInfo: post, pageURLString: currentURLString)
             }
@@ -1083,6 +1099,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
                     isLive: existing.isLive,
                     initialSeekSeconds: existing.initialSeekSeconds,
                     poToken: tok,
+                    authToken: existing.authToken,
                     cookiesHeader: existing.cookiesHeader,
                     userAgent: existing.userAgent,
                     referer: existing.referer
@@ -1187,8 +1204,12 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             ? "https://weverse.io/"
             : (pageURL?.absoluteString ?? "https://m.youtube.com/")
 
+        let weverseToken: String? = Self.isWeverseHost(pageURLString)
+            ? await fetchLiveWeverseBearerFromJS()
+            : nil
+
         if Self.isWeverseHost(pageURLString) {
-            onDiagnosticLog?("Weverse 網頁嗅探成功（\(isLive ? "直播" : "回放") \(kind == .hls ? "HLS" : "MP4")）：\(bestTitle)")
+            onDiagnosticLog?("Weverse 網頁嗅探成功（\(isLive ? "直播" : "回放") \(kind == .hls ? "HLS" : "MP4")，token=\(weverseToken != nil ? "有" : "無")）：\(bestTitle)")
         }
 
         detectedSource = StreamSource(
@@ -1199,6 +1220,7 @@ final class YouTubeWebController: NSObject, ObservableObject, WKNavigationDelega
             isLive: isLive,
             initialSeekSeconds: isLive ? 0 : seekSec,
             poToken: Self.isWeverseHost(pageURLString) ? nil : capturedPoToken,
+            authToken: weverseToken,
             cookiesHeader: cookieHeader,
             userAgent: Self.mobileSafariUserAgent,
             referer: referer

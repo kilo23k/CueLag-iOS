@@ -139,6 +139,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     }()
 
     private var cachedInitSegments: [URL: Data] = [:]
+    private var cachedAESKeys: [URL: Data] = [:]
     private var lastFallbackVideoID: String?
 
     func log(_ message: String) {
@@ -178,6 +179,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             isLive: src.isLive,
             initialSeekSeconds: src.initialSeekSeconds,
             poToken: src.poToken,
+            authToken: src.authToken,
             cookiesHeader: src.cookiesHeader,
             userAgent: src.userAgent,
             referer: src.referer,
@@ -576,6 +578,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         livePreviewText = ""
         processedSegmentsCount = 0
         cachedInitSegments.removeAll()
+        cachedAESKeys.removeAll()
         pipCompositor.resetCache()
         pipCompositor.setBurnInEnabled(false)
         currentAudioCursorPTS90k = 0
@@ -820,6 +823,13 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             let audioPlaylistURL: URL
             let audioPlaylistID: Int
 
+            let keyAuthHeaders: [String: String] = {
+                if source.effectiveAuthToken != nil || (source.pageURL?.host?.lowercased().contains("weverse.io") == true) {
+                    return source.headers(for: URL(string: "https://video-api.weverse.io/")!)
+                }
+                return source.httpHeaders
+            }()
+
             if isMaster {
                 let master = HLSParser.parseMaster(text: upstreamText, baseURL: source.masterURL)
                 log("解析 Master 清單：\(master.audioRenditions.count) 音訊軌、\(master.variants.count) 畫質軌")
@@ -841,6 +851,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     singleMediaURL: nil,
                     primaryAudioPlaylistID: audioPlaylistID,
                     headers: source.headers(for: source.masterURL),
+                    keyAuthHeaders: keyAuthHeaders,
                     poToken: source.poToken,
                     languageCode: settings.targetLanguageCode,
                     quality: settings.streamQuality
@@ -853,6 +864,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     singleMediaURL: source.masterURL,
                     primaryAudioPlaylistID: 0,
                     headers: source.headers(for: source.masterURL),
+                    keyAuthHeaders: keyAuthHeaders,
                     poToken: source.poToken,
                     languageCode: settings.targetLanguageCode,
                     quality: settings.streamQuality
@@ -939,7 +951,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                         }
 
                         do {
-                            let segData = try await fetchSegmentWith403Recovery(url: seg.uri, source: source)
+                            let rawSegData = try await fetchSegmentWith403Recovery(url: seg.uri, source: source)
                             consecutive403Count = 0
                             var initData: Data?
                             if let initURI = seg.initMapURI {
@@ -952,8 +964,19 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                                 }
                             }
 
+                            var playableSegData = rawSegData
+                            if let encKey = seg.encryptionKey, encKey.method.uppercased() == "AES-128" {
+                                let keyData = try await fetchAESKey(uri: encKey.uri, source: source)
+                                playableSegData = try HLSAES128Decryptor.decrypt(
+                                    data: rawSegData,
+                                    key: keyData,
+                                    ivHex: encKey.ivHex,
+                                    sequence: seg.sequence
+                                )
+                            }
+
                             let decoded = try await AudioExtractor.extractPCM16kMono(
-                                segmentData: segData,
+                                segmentData: playableSegData,
                                 initSegmentData: initData,
                                 fallbackDuration: seg.duration
                             )
@@ -1000,6 +1023,9 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                             }
                         } catch {
                             let nsErr = error as NSError
+                            if nsErr.domain == "CueLagAESAuth" {
+                                throw error
+                            }
                             log("切片 #\(seg.sequence) 處理略過：\(error.localizedDescription)")
                             if nsErr.code == 403 {
                                 consecutive403Count += 1
@@ -1035,6 +1061,9 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
                     try? await Task.sleep(nanoseconds: UInt64(sleepSec * 1_000_000_000))
                 } catch {
                     if Task.isCancelled { break }
+                    if (error as NSError).domain == "CueLagAESAuth" {
+                        throw error
+                    }
                     log("輪詢直播清單暫時失敗：\(error.localizedDescription)")
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
@@ -1518,6 +1547,35 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             throw NSError(domain: "CueLag", code: -2, userInfo: [NSLocalizedDescriptionKey: "無法解碼 UTF-8 內容"])
         }
         return text
+    }
+
+    private func fetchAESKey(uri: URL, source: StreamSource) async throws -> Data {
+        if let cached = cachedAESKeys[uri] {
+            return cached
+        }
+        let headers = source.headers(for: uri)
+        var req = URLRequest(url: uri)
+        for (k, v) in headers {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let (data, resp) = try await downloadSession.data(for: req)
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw NSError(
+                    domain: "CueLagAESAuth",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "此 Weverse 直播採用 AES-128 加密保護（HTTP \(http.statusCode)），請先在「瀏覽」分頁登入 Weverse 帳號後再開啟直播。"]
+                )
+            }
+            throw NSError(domain: "CueLag", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "AES 金鑰下載失敗（HTTP \(http.statusCode)）"])
+        }
+        guard data.count == 16 else {
+            throw NSError(domain: "CueLag", code: -4, userInfo: [NSLocalizedDescriptionKey: "AES 金鑰格式異常（\(data.count) bytes）"])
+        }
+        cachedAESKeys[uri] = data
+        proxyServer.seedDecryptionKey(uri: uri, data: data)
+        log("已取得並快取 HLS AES-128 解密金鑰（16 bytes），已同步至本機代理")
+        return data
     }
 
     private func fetchSegmentWith403Recovery(url: URL, source: StreamSource) async throws -> Data {

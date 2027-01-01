@@ -25,6 +25,12 @@ struct HLSMasterPlaylist {
     let rawLines: [String]
 }
 
+struct HLSEncryptionKey: Equatable {
+    let method: String   // e.g. "AES-128"
+    let uri: URL         // e.g. https://video-api.weverse.io/live-aes/lives/.../aes_key
+    let ivHex: String?   // optional 32-hex-char IV without "0x" prefix
+}
+
 struct HLSMediaSegment: Equatable {
     let sequence: Int
     let duration: Double
@@ -33,6 +39,7 @@ struct HLSMediaSegment: Equatable {
     let programDateTime: String?
     let hasDiscontinuity: Bool
     let keyLine: String?
+    let encryptionKey: HLSEncryptionKey?
 }
 
 struct HLSMediaPlaylist {
@@ -137,6 +144,7 @@ enum HLSParser {
         var isEnded = false
         var currentInitMap: URL?
         var currentKeyLine: String?
+        var currentEncryptionKey: HLSEncryptionKey?
         var pendingDuration: Double?
         var pendingPDT: String?
         var pendingDiscontinuity = false
@@ -159,7 +167,9 @@ enum HLSParser {
                     currentInitMap = resolved
                 }
             } else if line.hasPrefix("#EXT-X-KEY:") {
-                currentKeyLine = resolveKeyLineURI(line, baseURL: baseURL)
+                let parsedKey = parseKeyLine(line, baseURL: baseURL)
+                currentKeyLine = parsedKey.resolvedLine
+                currentEncryptionKey = parsedKey.key
             } else if line.hasPrefix("#EXT-X-PROGRAM-DATE-TIME:") {
                 pendingPDT = String(line.dropFirst("#EXT-X-PROGRAM-DATE-TIME:".count))
             } else if line == "#EXT-X-DISCONTINUITY" {
@@ -182,7 +192,8 @@ enum HLSParser {
                             initMapURI: currentInitMap,
                             programDateTime: pendingPDT,
                             hasDiscontinuity: pendingDiscontinuity,
-                            keyLine: currentKeyLine
+                            keyLine: currentKeyLine,
+                            encryptionKey: currentEncryptionKey
                         )
                     )
                 }
@@ -202,18 +213,44 @@ enum HLSParser {
         )
     }
 
-    private static func resolveKeyLineURI(_ line: String, baseURL: URL) -> String {
+    private static func parseKeyLine(_ line: String, baseURL: URL) -> (resolvedLine: String, key: HLSEncryptionKey?) {
         let attrs = parseAttributes(String(line.dropFirst("#EXT-X-KEY:".count)))
-        guard let uriStr = attrs["URI"],
-              !uriStr.lowercased().hasPrefix("http://"),
-              !uriStr.lowercased().hasPrefix("https://"),
-              let resolved = resolveHLSURL(uriStr, relativeTo: baseURL) else {
-            return line
+        let method = (attrs["METHOD"] ?? "NONE").uppercased()
+        if method == "NONE" {
+            return (line, nil)
         }
-        let pattern = #"URI="[^"]*""#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return line }
-        let range = NSRange(line.startIndex..., in: line)
-        return regex.stringByReplacingMatches(in: line, range: range, withTemplate: "URI=\"\(resolved.absoluteString)\"")
+        guard let uriStr = attrs["URI"], !uriStr.isEmpty else {
+            return (line, nil)
+        }
+        let resolvedURL: URL?
+        if uriStr.lowercased().hasPrefix("http://") || uriStr.lowercased().hasPrefix("https://") {
+            resolvedURL = URL(string: uriStr)
+        } else {
+            resolvedURL = resolveHLSURL(uriStr, relativeTo: baseURL)
+        }
+
+        var resolvedLine = line
+        if let resolvedURL,
+           !uriStr.lowercased().hasPrefix("http://"),
+           !uriStr.lowercased().hasPrefix("https://") {
+            let pattern = #"URI="[^"]*""#
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(line.startIndex..., in: line)
+                resolvedLine = regex.stringByReplacingMatches(in: line, range: range, withTemplate: "URI=\"\(resolvedURL.absoluteString)\"")
+            }
+        }
+
+        let rawIV = attrs["IV"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanIV: String? = {
+            guard let rawIV, !rawIV.isEmpty else { return nil }
+            if rawIV.lowercased().hasPrefix("0x") {
+                return String(rawIV.dropFirst(2))
+            }
+            return rawIV
+        }()
+
+        let encKey = resolvedURL.map { HLSEncryptionKey(method: method, uri: $0, ivHex: cleanIV) }
+        return (resolvedLine, encKey)
     }
 
     static func parseAttributes(_ raw: String) -> [String: String] {
