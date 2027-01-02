@@ -1,16 +1,29 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var coordinator: CueLagCoordinator
+    @EnvironmentObject var updateChecker: AppUpdateChecker
 
     @State private var revealAPIKey: Bool = false
     @State private var pastedKeyFeedback: Bool = false
+    @State private var showGlossaryBuilder: Bool = false
+    @State private var editingCustomPack: CustomGlossaryPack?
+    @State private var showJSONImportSheet: Bool = false
+    @State private var showJSONExporter: Bool = false
+    @State private var exportDocument = GlossaryJSONDocument(text: "[]")
+    @State private var glossaryFeedbackText: String?
+    @State private var showWhatsNewSheet: Bool = false
+    @State private var showUpdateSheet: Bool = false
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0"
+    }
 
     private var appVersionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
-        return "版本 \(version)"
+        "版本 \(appVersion)"
     }
 
     var body: some View {
@@ -22,6 +35,52 @@ struct SettingsView: View {
                 diagnosticsAndAboutSection
             }
             .navigationTitle("設定")
+            .sheet(isPresented: $showGlossaryBuilder, onDismiss: { editingCustomPack = nil }) {
+                CustomGlossaryBuilderSheet(settings: settings, editingPack: editingCustomPack) { pack in
+                    showFeedback("已儲存並啟用「\(pack.name)」")
+                    coordinator.reloadGeminiWithUpdatedGlossary(settings: settings, reason: "更新自訂詞庫：\(pack.name)")
+                }
+            }
+            .sheet(isPresented: $showJSONImportSheet) {
+                GlossaryJSONImportSheet(settings: settings) { imported in
+                    showFeedback("已匯入 \(imported.count) 組詞庫並自動啟用")
+                    coordinator.reloadGeminiWithUpdatedGlossary(settings: settings, reason: "匯入詞庫 JSON")
+                }
+            }
+            .sheet(isPresented: $showWhatsNewSheet) {
+                WhatsNewSheetView(version: appVersion, showDismissForever: false, onDismissForever: nil)
+            }
+            .sheet(isPresented: $showUpdateSheet) {
+                if let update = updateChecker.availableUpdate {
+                    AppUpdateSheetView(
+                        currentVersion: appVersion,
+                        release: update,
+                        onSkipVersion: {
+                            settings.skippedUpdateVersion = update.version
+                        }
+                    )
+                }
+            }
+            .fileExporter(
+                isPresented: $showJSONExporter,
+                document: exportDocument,
+                contentType: .json,
+                defaultFilename: "cuelag-glossaries"
+            ) { result in
+                if case .success = result {
+                    CueLagHaptics.notification(.success)
+                    showFeedback("已匯出 .json 詞庫檔")
+                }
+            }
+        }
+    }
+
+    private func showFeedback(_ message: String) {
+        glossaryFeedbackText = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+            if glossaryFeedbackText == message {
+                glossaryFeedbackText = nil
+            }
         }
     }
 
@@ -91,11 +150,17 @@ struct SettingsView: View {
                     Text(preset.displayName).tag(preset.rawValue)
                 }
             }
+            .onChange(of: settings.modelPreset) { _ in
+                coordinator.reloadGeminiWithUpdatedGlossary(settings: settings, reason: "切換翻譯模型")
+            }
 
             if settings.modelPreset == GeminiModelPreset.custom.rawValue {
                 TextField("自訂模型 ID（例如 gemini-4-live-translate）", text: $settings.customModelID)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
+                    .onSubmit {
+                        coordinator.reloadGeminiWithUpdatedGlossary(settings: settings, reason: "更新自訂模型 ID")
+                    }
             }
 
             Picker("目標翻譯語言", selection: $settings.targetLanguageCode) {
@@ -103,12 +168,18 @@ struct SettingsView: View {
                     Text(lang.displayName).tag(lang.rawValue)
                 }
             }
+            .onChange(of: settings.targetLanguageCode) { _ in
+                coordinator.reloadGeminiWithUpdatedGlossary(settings: settings, reason: "切換目標語言")
+            }
 
             Toggle("原音已是目標語言時仍輸出字幕", isOn: $settings.echoTargetLanguage)
+                .onChange(of: settings.echoTargetLanguage) { _ in
+                    coordinator.reloadGeminiWithUpdatedGlossary(settings: settings, reason: "切換原音回顯")
+                }
         } header: {
             Text("Gemini Live 翻譯")
         } footer: {
-            Text("推薦使用官方 gemini-4-live-translate（專攻即時口譯），由本機透過 WebSocket 直連 Google，不經過任何第三方伺服器。")
+            Text("推薦使用官方 gemini-4-live-translate（57 分鐘長連線＋雙連線無縫交接），由本機透過 WebSocket 直連 Google，不經過任何第三方伺服器。")
         }
     }
 
@@ -175,20 +246,137 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Section 3: Gender-Separated K-pop Glossary Packs
+    // MARK: - Section 3: 37 Rich Glossary Packs, Stream Note, AI/Wiki Generator & JSON Import/Export
 
     private var glossarySection: some View {
         Section {
-            GlossaryCategoryPickerView(settings: settings)
-                .padding(.vertical, 4)
+            StreamNoteInputRow(note: $settings.streamNote) {
+                coordinator.reloadGeminiWithUpdatedGlossary(settings: settings, reason: "更新本場直播備註")
+            }
+            .padding(.vertical, 2)
 
-            TextEditor(text: $settings.glossaryText)
-                .font(.footnote.monospaced())
-                .frame(minHeight: 100)
-                .accessibilityLabel("自訂詞庫內容")
+            GlossaryCategoryPickerView(
+                settings: settings,
+                collapsedCategoriesByDefault: [.general, .girlGroups, .boyGroups],
+                onEditCustomPack: { pack in
+                    editingCustomPack = pack
+                    showGlossaryBuilder = true
+                },
+                onCreateCustomPack: {
+                    editingCustomPack = nil
+                    showGlossaryBuilder = true
+                }
+            )
+            .padding(.vertical, 4)
+
+            HStack(spacing: 8) {
+                Button {
+                    CueLagHaptics.impact(.light)
+                    editingCustomPack = nil
+                    showGlossaryBuilder = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.footnote.weight(.semibold))
+                        Text("AI／Wiki 新增")
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .padding(.horizontal, 10)
+                    .background(Capsule().fill(Color.accentColor))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    CueLagHaptics.impact(.light)
+                    showJSONImportSheet = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "square.and.arrow.down")
+                            .font(.footnote.weight(.medium))
+                        Text("匯入 JSON")
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.accentColor)
+                    .frame(minHeight: 36)
+                    .padding(.horizontal, 12)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if !settings.customGlossaryPacks.isEmpty {
+                    Menu {
+                        Button {
+                            exportDocument = GlossaryJSONDocument(
+                                text: GlossaryManager.exportPacksJSON(settings.customGlossaryPacks)
+                            )
+                            showJSONExporter = true
+                        } label: {
+                            Label("儲存為 .json 檔案", systemImage: "folder")
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = GlossaryManager.exportPacksJSON(settings.customGlossaryPacks)
+                            CueLagHaptics.notification(.success)
+                            showFeedback("已複製 \(settings.customGlossaryPacks.count) 組詞庫 JSON")
+                        } label: {
+                            Label("複製全部 JSON", systemImage: "doc.on.doc")
+                        }
+
+                        ShareLink(
+                            item: GlossaryManager.exportPacksJSON(settings.customGlossaryPacks),
+                            subject: Text("CueLag 我的詞庫 JSON")
+                        ) {
+                            Label("分享 JSON 文字", systemImage: "square.and.arrow.up")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.footnote.weight(.medium))
+                            Text("匯出")
+                                .font(.footnote.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(.accentColor)
+                        .frame(minHeight: 36)
+                        .padding(.horizontal, 12)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 4)
+
+            if let feedback = glossaryFeedbackText {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                    Text(feedback)
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundColor(.green)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("額外單行自訂詞彙（一行一條：原文 = 譯名）")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                TextEditor(text: $settings.glossaryText)
+                    .font(.footnote.monospaced())
+                    .frame(minHeight: 88)
+                    .accessibilityLabel("額外自訂詞彙內容")
+            }
+            .padding(.vertical, 2)
         } header: {
             HStack {
-                Text("K-pop 快捷詞庫包與自訂詞庫")
+                Text("詞庫包（37 組＋我的詞庫）與本場備註")
                 Spacer()
                 if !settings.selectedPresetIDs.isEmpty {
                     Text("已啟用 \(settings.selectedPresetIDs.count) 個")
@@ -197,11 +385,11 @@ struct SettingsView: View {
                 }
             }
         } footer: {
-            Text("勾選團體即可自動套用成員名與粉絲名（看直播時也能直接在播放器裡快速切換）；下方可補充額外專有名詞，一行一條。")
+            Text("支援搜尋團體／成員／粉絲名、AI／Wikipedia 自動生成專屬詞庫及與 Chrome 1.6 互通的 JSON 匯出入；本場直播備註會跨場次保留直到手動清除。")
         }
     }
 
-    // MARK: - Section 4: Shortcut Guide, Diagnostics & About
+    // MARK: - Section 4: Shortcut Guide, Diagnostics, What's New & Developer Links
 
     private var diagnosticsAndAboutSection: some View {
         Section("快捷方式、診斷與關於") {
@@ -223,6 +411,88 @@ struct SettingsView: View {
                 }
             }
 
+            Toggle("啟動時自動檢查更新", isOn: $settings.autoCheckForUpdates)
+
+            Button {
+                CueLagHaptics.impact(.light)
+                if updateChecker.availableUpdate != nil {
+                    showUpdateSheet = true
+                } else {
+                    Task {
+                        await updateChecker.checkNow(manual: true)
+                        if updateChecker.availableUpdate != nil {
+                            CueLagHaptics.notification(.success)
+                            showUpdateSheet = true
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Label("檢查更新", systemImage: "arrow.triangle.2.circlepath")
+                        .foregroundColor(.primary)
+                    Spacer()
+                    if updateChecker.isChecking {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if let update = updateChecker.availableUpdate {
+                        Text("有新版 v\(update.version)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.green))
+                    } else if let status = updateChecker.statusMessage {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text(appVersionText)
+                            .font(.footnote.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .disabled(updateChecker.isChecking)
+
+            Button {
+                CueLagHaptics.impact(.light)
+                showWhatsNewSheet = true
+            } label: {
+                HStack {
+                    Label("v\(appVersion) 更新內容", systemImage: "sparkles.rectangle.stack")
+                        .foregroundColor(.primary)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if let url = URL(string: "https://github.com/kilo23k/CueLag-iOS") {
+                Link(destination: url) {
+                    Label("GitHub · CueLag-iOS", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+            }
+
+            if let url = URL(string: "https://github.com/kilo23k/CueLag") {
+                Link(destination: url) {
+                    Label("GitHub · CueLag（Chrome 版）", systemImage: "globe")
+                }
+            }
+
+            if let url = URL(string: "https://www.threads.com/@kilo23k_9800x3d?hl=zh-tw") {
+                Link(destination: url) {
+                    Label("Threads（@kilo23k_9800x3d）", systemImage: "at")
+                }
+            }
+
+            if let url = URL(string: "https://kilo23k.bobaboba.me") {
+                Link(destination: url) {
+                    Label("支持開發（bobaboba）", systemImage: "cup.and.saucer.fill")
+                }
+            }
+
             HStack {
                 Label("CueLag for iOS", systemImage: "captions.bubble.fill")
                 Spacer()
@@ -234,63 +504,200 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Reusable Gender-Separated K-pop Glossary Grid (Shared by Settings & Player Sheet)
+// MARK: - Shared What's New Sheet (Used by Both Home One-Time Card & Settings -> About)
 
-struct GlossaryCategoryPickerView: View {
-    @ObservedObject var settings: AppSettings
+struct WhatsNewSheetView: View {
+    let version: String
+    let showDismissForever: Bool
+    let onDismissForever: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            ForEach(GlossaryCategory.allCases) { category in
-                let items = GlossaryPresets.presets(in: category)
-                if !items.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Text(category.rawValue)
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.secondary)
-                            let activeInCat = items.filter { settings.selectedPresetIDs.contains($0.id) }.count
-                            if activeInCat > 0 {
-                                Text("\(activeInCat)")
-                                    .font(.caption2.weight(.bold).monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(Color.accentColor.opacity(0.18))
-                                    .foregroundColor(.accentColor)
-                                    .clipShape(Capsule())
-                            }
-                        }
+        NavigationStack {
+            List {
+                Section("v\(version) 更新亮點") {
+                    featureRow(
+                        icon: "arrow.triangle.branch",
+                        tint: .blue,
+                        title: "雙連線無縫交接與時間軸防撞",
+                        detail: "57 分鐘 GoAway 與播放中切換詞庫／備註／語言時先建備援連線，於 550ms 停頓縫隙切換（逼近上限 1.5s 雙送去重＋5s 排空）；晚到字幕自動補位救場，診斷日誌自動遮罩 API Key。"
+                    )
+                    featureRow(
+                        icon: "text.book.closed.fill",
+                        tint: .purple,
+                        title: "37 組豐富詞庫＋搜尋＋自動偵測＋本場備註",
+                        detail: "內建通用 67 條＋19 女團＋17 男團（新增 CORTIS、BOYNEXTDOOR、TWS、NCT WISH/DREAM、ATEEZ、SHINee、DAY6、fromis_9 等），支援即時搜尋、已選膠囊、Weverse／YouTube 自動偵測提示條與單行本場直播備註。"
+                    )
+                    featureRow(
+                        icon: "sparkles",
+                        tint: .indigo,
+                        title: "AI／Wikipedia 動態詞庫與 JSON 匯出入",
+                        detail: "輸入團名、VTuber、遊戲、節目名或 Wikipedia 網址，自動抓取條目並用 Flash-Lite 生成專屬詞庫；支援 .json 檔案與剪貼簿匯出入，與 Chrome CueLagUI 1.6 互通。"
+                    )
+                    featureRow(
+                        icon: "shield.checkered",
+                        tint: .green,
+                        title: "Weverse＋YouTube 防卡片頭廣告修復",
+                        detail: "區分已驗證正片與通用嗅探權重並嚴格過濾廣告串流，徹底修復免費帳號看 Weverse 回放或 YouTube 影片被片頭廣告綁架鎖死的問題。"
+                    )
+                    featureRow(
+                        icon: "paintbrush.pointed.fill",
+                        tint: .orange,
+                        title: "iOS 26 介面打磨、自動檢查更新與開發者連結",
+                        detail: "修正首頁右上角「翻譯就緒」工具列按鈕在 iOS 26 Liquid Glass 下雙層膠囊重疊問題，新增 GitHub Releases 自動檢查更新（含一鍵下載最新 IPA）、更新內容與 GitHub／Threads／bobaboba 連結。"
+                    )
+                }
 
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 8)], spacing: 8) {
-                            ForEach(items) { preset in
-                                let selected = settings.selectedPresetIDs.contains(preset.id)
-                                Button {
-                                    CueLagHaptics.selection()
-                                    settings.togglePreset(preset.id)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                            .font(.footnote)
-                                        Text(preset.name)
-                                            .font(.footnote.weight(.medium))
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.82)
-                                    }
-                                    .frame(maxWidth: .infinity, minHeight: 40)
-                                    .padding(.horizontal, 10)
-                                    .background(selected ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
-                                    .foregroundColor(selected ? .accentColor : .primary)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(selected ? Color.accentColor.opacity(0.6) : Color.clear, lineWidth: 1)
-                                    )
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityValue(selected ? "已選取" : "未選取")
+                Section("開發者與專案連結") {
+                    if let url = URL(string: "https://github.com/kilo23k/CueLag-iOS") {
+                        Link(destination: url) {
+                            Label("GitHub · CueLag-iOS", systemImage: "chevron.left.forwardslash.chevron.right")
+                        }
+                    }
+                    if let url = URL(string: "https://github.com/kilo23k/CueLag") {
+                        Link(destination: url) {
+                            Label("GitHub · CueLag（Chrome 版）", systemImage: "globe")
+                        }
+                    }
+                    if let url = URL(string: "https://www.threads.com/@kilo23k_9800x3d?hl=zh-tw") {
+                        Link(destination: url) {
+                            Label("Threads（@kilo23k_9800x3d）", systemImage: "at")
+                        }
+                    }
+                    if let url = URL(string: "https://kilo23k.bobaboba.me") {
+                        Link(destination: url) {
+                            Label("支持開發（bobaboba）", systemImage: "cup.and.saucer.fill")
+                        }
+                    }
+                }
+
+                if showDismissForever {
+                    Section {
+                        Button {
+                            CueLagHaptics.notification(.success)
+                            onDismissForever?()
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text("知道了，不再於首頁提示此版本")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
                             }
                         }
                     }
+                }
+            }
+            .navigationTitle("更新內容 v\(version)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("關閉") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func featureRow(icon: String, tint: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: icon)
+                .font(.body.weight(.semibold))
+                .foregroundColor(tint)
+                .frame(width: 26, height: 26)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+// MARK: - App Update Sheet (GitHub Releases Auto-Check + Direct IPA Download)
+
+struct AppUpdateSheetView: View {
+    let currentVersion: String
+    let release: GitHubReleaseInfo
+    let onSkipVersion: (() -> Void)?
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.green.opacity(0.16))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: "arrow.down.app.fill")
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(.green)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(release.title)
+                                .font(.headline)
+                            Text("目前版本 v\(currentVersion) → 最新版本 v\(release.version)")
+                                .font(.footnote.monospacedDigit())
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if !release.notes.isEmpty {
+                    Section("版本更新說明") {
+                        Text(release.notes)
+                            .font(.footnote)
+                            .foregroundColor(.primary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, 4)
+                    }
+                }
+
+                Section("下載與安裝") {
+                    if let ipaURL = release.ipaDownloadURL {
+                        Link(destination: ipaURL) {
+                            Label("直接下載最新 IPA（v\(release.version)）", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+
+                    Link(destination: release.releasePageURL) {
+                        Label("前往 GitHub Release 頁面", systemImage: "safari")
+                    }
+                }
+
+                if let onSkipVersion {
+                    Section {
+                        Button(role: .destructive) {
+                            CueLagHaptics.impact(.light)
+                            onSkipVersion()
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text("暫時略過 v\(release.version)")
+                                Spacer()
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("發現新版本")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("稍後") { dismiss() }
                 }
             }
         }

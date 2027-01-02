@@ -8,6 +8,7 @@ import UIKit
 /// 4. Current translation status strip (with quick K-pop glossary switcher)
 struct HomeView: View {
     @EnvironmentObject var settings: AppSettings
+    @EnvironmentObject var updateChecker: AppUpdateChecker
     let coordinator: CueLagCoordinator
     @ObservedObject var recentStore: RecentWatchStore
 
@@ -16,11 +17,25 @@ struct HomeView: View {
 
     @State private var quickURLInput: String = ""
     @State private var showGlossarySheet: Bool = false
+    @State private var showWhatsNewSheet: Bool = false
+    @State private var showUpdateSheet: Bool = false
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0"
+    }
+
+    private var visibleUpdate: GitHubReleaseInfo? {
+        guard let update = updateChecker.availableUpdate,
+              settings.skippedUpdateVersion != update.version else { return nil }
+        return update
+    }
+
+    private var shouldShowWhatsNewBanner: Bool {
+        settings.dismissedWhatsNewVersion != appVersion
+    }
 
     private var activeGlossarySummary: String {
-        let names = GlossaryPresets.all
-            .filter { settings.selectedPresetIDs.contains($0.id) }
-            .map(\.name)
+        let names = settings.selectedPresets().map(\.name)
         if names.isEmpty {
             return "尚未啟用預設詞庫包"
         }
@@ -31,6 +46,11 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
+                    if let update = visibleUpdate {
+                        updateAvailableCard(update)
+                    } else if shouldShowWhatsNewBanner {
+                        whatsNewBannerCard
+                    }
                     quickLaunchSection
                     platformsSection
                     recentWatchSection
@@ -44,32 +64,200 @@ struct HomeView: View {
             .navigationTitle("CueLag")
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        CueLagHaptics.impact(.light)
-                        onOpenSettings()
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: settings.hasValidAPIKey ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .font(.caption.weight(.semibold))
-                            Text(settings.hasValidAPIKey ? "翻譯就緒" : "設定 Key")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule()
-                                .fill(settings.hasValidAPIKey ? Color.green.opacity(0.16) : Color.orange.opacity(0.18))
-                        )
-                        .foregroundColor(settings.hasValidAPIKey ? .green : .orange)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(settings.hasValidAPIKey ? "Gemini 翻譯已就緒，點此前往設定" : "尚未設定 Gemini API Key，點此前往設定")
+                    apiStatusToolbarButton
                 }
             }
             .sheet(isPresented: $showGlossarySheet) {
                 homeGlossarySheet
             }
+            .sheet(isPresented: $showWhatsNewSheet) {
+                WhatsNewSheetView(version: appVersion, showDismissForever: true) {
+                    settings.dismissedWhatsNewVersion = appVersion
+                }
+            }
+            .sheet(isPresented: $showUpdateSheet) {
+                if let update = updateChecker.availableUpdate {
+                    AppUpdateSheetView(
+                        currentVersion: appVersion,
+                        release: update,
+                        onSkipVersion: {
+                            settings.skippedUpdateVersion = update.version
+                        }
+                    )
+                }
+            }
         }
+    }
+
+    @ViewBuilder
+    private var apiStatusToolbarButton: some View {
+        let statusColor: Color = settings.hasValidAPIKey ? .green : .orange
+        let statusIcon = settings.hasValidAPIKey ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+        let statusTitle = settings.hasValidAPIKey ? "翻譯就緒" : "設定 Key"
+        let a11yLabel = settings.hasValidAPIKey
+            ? "Gemini 翻譯已就緒，點此前往設定"
+            : "尚未設定 Gemini API Key，點此前往設定"
+
+        if #available(iOS 26.0, *) {
+            // iOS 26 Liquid Glass wraps ToolbarItem in its own glass capsule platter;
+            // render clean foreground content directly so there is never a nested double capsule.
+            Button {
+                CueLagHaptics.impact(.light)
+                onOpenSettings()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: statusIcon)
+                        .font(.caption.weight(.semibold))
+                    Text(statusTitle)
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(statusColor)
+            }
+            .accessibilityLabel(a11yLabel)
+        } else {
+            Button {
+                CueLagHaptics.impact(.light)
+                onOpenSettings()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: statusIcon)
+                        .font(.caption.weight(.semibold))
+                    Text(statusTitle)
+                        .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule()
+                        .fill(statusColor.opacity(settings.hasValidAPIKey ? 0.16 : 0.18))
+                )
+                .foregroundColor(statusColor)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(a11yLabel)
+        }
+    }
+
+    private func updateAvailableCard(_ release: GitHubReleaseInfo) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.green.opacity(0.16))
+                    .frame(width: 38, height: 38)
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.green)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("發現新版本 v\(release.version)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.primary)
+                Text("目前為 v\(appVersion)，點此查看更新並下載 IPA")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                CueLagHaptics.impact(.light)
+                showUpdateSheet = true
+            } label: {
+                Text("更新")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.green))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                CueLagHaptics.impact(.light)
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    settings.skippedUpdateVersion = release.version
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("暫時略過此版本更新提示")
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.green.opacity(0.32), lineWidth: 0.75)
+        )
+    }
+
+    private var whatsNewBannerCard: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.16))
+                    .frame(width: 38, height: 38)
+                Image(systemName: "sparkles")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.accentColor)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("v\(appVersion) 更新內容")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.primary)
+                Text("雙連線交接 · 37 組＋AI 詞庫 · 防卡片頭廣告")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                CueLagHaptics.impact(.light)
+                showWhatsNewSheet = true
+            } label: {
+                Text("查看")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.accentColor))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                CueLagHaptics.impact(.light)
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    settings.dismissedWhatsNewVersion = appVersion
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("不再於首頁提示此版本更新內容")
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.accentColor.opacity(0.28), lineWidth: 0.75)
+        )
     }
 
     // MARK: - Section 1: Quick-Launch URL Bar + Zero-Popup Native PasteButton
@@ -414,14 +602,15 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("勾選接下來要看的團體詞庫，啟動直播或影片時會自動套用成員與粉絲名。")
+                    Text("勾選接下來要看的團體詞庫或填寫本場直播備註，啟動直播或影片時會自動套用。")
                         .font(.footnote)
                         .foregroundColor(.secondary)
+                    StreamNoteInputRow(note: $settings.streamNote)
                     GlossaryCategoryPickerView(settings: settings)
                 }
                 .padding(16)
             }
-            .navigationTitle("快速切換詞庫包")
+            .navigationTitle("快速切換詞庫與備註")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

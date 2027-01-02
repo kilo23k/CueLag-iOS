@@ -17,6 +17,19 @@ struct CueLagPlayerView: View {
     @State private var showDelayControls: Bool = false
     @State private var showQuickGlossarySheet: Bool = false
     @State private var autoScrollEnabled: Bool = true
+    @State private var dismissedDetectKey: String = ""
+
+    private var currentDetectKey: String {
+        "\(coordinator.currentSource?.pageURL?.absoluteString ?? "")|\(coordinator.currentSource?.title ?? "")"
+    }
+
+    private var suggestedPresets: [GlossaryPreset] {
+        guard dismissedDetectKey != currentDetectKey else { return [] }
+        return settings.detectUnselectedPresets(
+            urlString: coordinator.currentSource?.pageURL?.absoluteString,
+            title: coordinator.currentSource?.title
+        )
+    }
 
     private var currentModeIsLive: Bool {
         coordinator.currentSessionIsLive
@@ -50,6 +63,30 @@ struct CueLagPlayerView: View {
                 .overlay(Color(.separator).opacity(0.45))
             controlBar
 
+            if !suggestedPresets.isEmpty {
+                GlossaryAutoDetectBanner(
+                    presets: suggestedPresets,
+                    onApply: {
+                        let names = suggestedPresets.map(\.name).joined(separator: "、")
+                        for preset in suggestedPresets {
+                            settings.selectedPresetIDs.insert(preset.id)
+                        }
+                        dismissedDetectKey = currentDetectKey
+                        coordinator.reloadGeminiWithUpdatedGlossary(
+                            settings: settings,
+                            reason: "套用自動偵測詞庫：\(names)"
+                        )
+                    },
+                    onDismiss: {
+                        dismissedDetectKey = currentDetectKey
+                    }
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(.systemBackground))
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+            }
+
             if showDelayControls {
                 delayTuningPanel
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
@@ -66,6 +103,7 @@ struct CueLagPlayerView: View {
         .background(Color(.systemBackground).ignoresSafeArea())
         .preferredColorScheme(.dark)
         .animation(reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.22), value: showDelayControls)
+        .animation(reduceMotion ? .easeInOut(duration: 0.15) : .easeInOut(duration: 0.2), value: suggestedPresets.map(\.id))
         .sheet(isPresented: $showQuickGlossarySheet) {
             quickGlossarySheet
         }
@@ -318,7 +356,7 @@ struct CueLagPlayerView: View {
             controlChip(
                 title: settings.selectedPresetIDs.isEmpty ? "詞庫" : "詞庫 \(settings.selectedPresetIDs.count)",
                 systemImage: "text.book.closed",
-                isActive: !settings.selectedPresetIDs.isEmpty
+                isActive: !settings.selectedPresetIDs.isEmpty || !settings.streamNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ) {
                 CueLagHaptics.selection()
                 showQuickGlossarySheet = true
@@ -505,21 +543,23 @@ struct CueLagPlayerView: View {
         .background(Color(.systemBackground))
     }
 
-    // MARK: - In-Player Quick K-pop Glossary Sheet (Gender-Separated + Live Hot-Reload)
+    // MARK: - In-Player Quick K-pop Glossary Sheet (Search + Stream Note + Live Seamless Handover)
 
     private var quickGlossarySheet: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("勾選目前觀看的團體詞庫，點「套用並更新翻譯」就會立刻生效，不會中斷影片播放。")
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("勾選團體詞庫或填寫本場直播備註，點「套用並更新」會透過雙連線無縫交接生效，不中斷播放也不漏字。")
                         .font(.footnote)
                         .foregroundColor(.secondary)
+
+                    StreamNoteInputRow(note: $settings.streamNote)
 
                     GlossaryCategoryPickerView(settings: settings)
                 }
                 .padding(16)
             }
-            .navigationTitle("快速切換詞庫包")
+            .navigationTitle("快速切換詞庫與備註")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -531,7 +571,10 @@ struct CueLagPlayerView: View {
                     Button("套用並更新") {
                         CueLagHaptics.notification(.success)
                         showQuickGlossarySheet = false
-                        coordinator.reloadGeminiWithUpdatedGlossary(settings: settings)
+                        coordinator.reloadGeminiWithUpdatedGlossary(
+                            settings: settings,
+                            reason: "更新詞庫／本場直播備註"
+                        )
                     }
                     .fontWeight(.semibold)
                 }

@@ -28,6 +28,7 @@ struct StreamSource: Equatable, Identifiable {
     let cookiesHeader: String?
     let userAgent: String
     let referer: String?
+    let isVerifiedMainStream: Bool
     let detectedAt: Date
 
     init(
@@ -42,6 +43,7 @@ struct StreamSource: Equatable, Identifiable {
         cookiesHeader: String?,
         userAgent: String,
         referer: String?,
+        isVerifiedMainStream: Bool = false,
         detectedAt: Date = Date()
     ) {
         self.masterURL = masterURL
@@ -55,6 +57,7 @@ struct StreamSource: Equatable, Identifiable {
         self.cookiesHeader = cookiesHeader
         self.userAgent = userAgent
         self.referer = referer
+        self.isVerifiedMainStream = isVerifiedMainStream
         self.detectedAt = detectedAt
     }
 

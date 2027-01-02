@@ -130,6 +130,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     private var activeTurnStartPTS90k: UInt64?
     private var pendingInputText: String = ""
     private var pendingOutputText: String = ""
+    private var recentCommittedOutputTail: String = ""
+    private var recentCommittedInputTail: String = ""
     private var lastCueCommitDate: Date = Date()
 
     private let downloadSession: URLSession = {
@@ -143,7 +145,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
     private var lastFallbackVideoID: String?
 
     func log(_ message: String) {
-        let line = "[\(logDateFormatter.string(from: Date()))] \(message)"
+        let safeMessage = activeSettings.map { GlossaryManager.redactSecret(message, apiKey: $0.apiKey) } ?? message
+        let line = "[\(logDateFormatter.string(from: Date()))] \(safeMessage)"
         diagnosticLogs.append(line)
         if diagnosticLogs.count > 150 {
             diagnosticLogs.removeFirst(diagnosticLogs.count - 150)
@@ -183,6 +186,7 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             cookiesHeader: src.cookiesHeader,
             userAgent: src.userAgent,
             referer: src.referer,
+            isVerifiedMainStream: src.isVerifiedMainStream,
             detectedAt: src.detectedAt
         )
         recentStore.updateTitle(for: src, title: title)
@@ -585,6 +589,8 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         activeTurnStartPTS90k = nil
         pendingInputText = ""
         pendingOutputText = ""
+        recentCommittedOutputTail = ""
+        recentCommittedInputTail = ""
 
         log("啟動 CueLag [\(source.kind == .hls ? (source.isLive ? "HLS直播" : "HLS影片") : "MP4影片")]：\(source.title)")
         let hasPotInURL = source.masterURL.absoluteString.contains("pot=") || source.masterURL.absoluteString.contains("/pot/")
@@ -673,13 +679,19 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         attachAndPlayHLS(localMasterURL: masterURL, initialSeekSeconds: currentPos)
     }
 
-    /// Hot-reloads Gemini Live with newly selected K-pop glossary packs without stopping video playback.
-    func reloadGeminiWithUpdatedGlossary(settings: AppSettings) {
+    /// Hot-reloads Gemini Live via dual-connection Make-Before-Break handover without stopping video or dropping subtitles.
+    func reloadGeminiWithUpdatedGlossary(settings: AppSettings, reason: String = "更新詞庫／設定") {
         activeSettings = settings
-        guard state == .playing || isShowingPlayer, currentSource != nil else { return }
-        clearPendingTranscriptBuffers()
-        log("套用新詞庫設定（已啟用 \(settings.selectedPresetIDs.count) 個詞庫包），無縫重新連線 Gemini…")
-        connectGemini(settings: settings)
+        guard state != .idle || isShowingPlayer, currentSource != nil else { return }
+
+        let newConfig = makeGeminiConfig(from: settings)
+        if let client = geminiClient {
+            log("套用\(reason)（已啟用 \(settings.selectedPresetIDs.count) 個詞庫包），啟動雙連線無縫交接…")
+            client.prepareHandover(config: newConfig, reason: reason, graceSeconds: 45.0, immediate: false)
+        } else {
+            clearPendingTranscriptBuffers()
+            connectGemini(settings: settings)
+        }
     }
 
     func updateSubtitleOffset(_ newOffset: Double) {
@@ -1293,17 +1305,31 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
     // MARK: - Gemini Live Connection & Transcript Timeline Mapping
 
-    private func connectGemini(settings: AppSettings) {
-        geminiClient?.disconnect()
-
-        let config = GeminiLiveConfig(
+    private func makeGeminiConfig(from settings: AppSettings) -> GeminiLiveConfig {
+        GeminiLiveConfig(
             apiKey: settings.apiKey,
             modelID: settings.effectiveModelID,
             targetLanguageCode: settings.targetLanguageCode,
             echoTargetLanguage: settings.echoTargetLanguage,
             systemInstruction: settings.buildSystemInstruction()
         )
+    }
 
+    private func currentPlaybackPTS90kForRescue() -> UInt64? {
+        guard state == .playing, let source = currentSource else { return nil }
+        if source.kind == .directMedia {
+            guard let sec = player?.currentTime().seconds, sec.isFinite && sec >= 0 else { return nil }
+            return UInt64((sec * 90000.0).rounded())
+        }
+        let delayTicks = UInt64((activeSessionDelay * 90000.0).rounded())
+        guard currentAudioCursorPTS90k > delayTicks else { return nil }
+        return currentAudioCursorPTS90k - delayTicks
+    }
+
+    private func connectGemini(settings: AppSettings) {
+        geminiClient?.disconnect()
+
+        let config = makeGeminiConfig(from: settings)
         log("正在連線 Gemini Live（\(config.modelID) → \(config.targetLanguageCode)）…")
 
         let client = GeminiLiveClient(config: config) { [weak self] event in
@@ -1317,11 +1343,17 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
 
     private func handleGeminiEvent(_ event: GeminiLiveEvent) {
         switch event {
-        case .connected:
+        case .connected(let isHandover):
             geminiConnected = true
-            log("Gemini Live 已就緒，開始接收即時譯文")
+            if !isHandover {
+                log("Gemini Live 已就緒，開始接收即時譯文")
+            }
 
-        case .inputTranscriptDelta(let delta):
+        case .inputTranscriptDelta(let rawDelta, let dedupeSeam):
+            let delta = dedupeSeam
+                ? GeminiLiveClient.stripOverlap(recentTail: recentCommittedInputTail, incomingText: rawDelta)
+                : rawDelta
+            guard !delta.isEmpty else { return }
             if activeTurnStartPTS90k == nil {
                 let latencyTicks: UInt64 = 72_000
                 activeTurnStartPTS90k = currentAudioCursorPTS90k > latencyTicks
@@ -1330,7 +1362,11 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             }
             pendingInputText += delta
 
-        case .outputTranscriptDelta(let delta):
+        case .outputTranscriptDelta(let rawDelta, let dedupeSeam):
+            let delta = dedupeSeam
+                ? GeminiLiveClient.stripOverlap(recentTail: recentCommittedOutputTail, incomingText: rawDelta)
+                : rawDelta
+            guard !delta.isEmpty else { return }
             if activeTurnStartPTS90k == nil {
                 let latencyTicks: UInt64 = 144_000 // ~1.6s model latency compensation
                 activeTurnStartPTS90k = currentAudioCursorPTS90k > latencyTicks
@@ -1352,25 +1388,15 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
         case .turnComplete:
             commitPendingCue()
 
-        case .goAway(let timeLeft):
-            log("收到 Gemini GoAway（剩餘 \(timeLeft ?? "短時間")），自動無縫重連…")
-            if let settings = activeSettings {
-                connectGemini(settings: settings)
-            }
+        case .log(let msg):
+            log(msg)
 
         case .error(let msg):
             log("Gemini 錯誤：\(msg)")
 
         case .disconnected(let reason):
             geminiConnected = false
-            log("Gemini 斷線：\(reason)")
-            if state != .idle, let settings = activeSettings {
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard let self, self.state != .idle else { return }
-                    self.connectGemini(settings: settings)
-                }
-            }
+            log("Gemini 斷線（\(reason)），等待自動重連…")
         }
     }
 
@@ -1394,16 +1420,22 @@ final class CueLagCoordinator: NSObject, ObservableObject, AVPlayerItemLegibleOu
             turnEndPTS90k: max(endPTS, startPTS &+ 144_000)
         )
 
+        let playbackPTS = currentPlaybackPTS90kForRescue()
         var lastEndPTS = endPTS
         for (idx, item) in distributed.enumerated() {
             let cue = subtitleStore.appendCue(
                 startPTS90k: item.startPTS90k,
                 endPTS90k: item.endPTS90k,
                 originalText: idx == 0 ? originalText : "",
-                translatedText: item.text
+                translatedText: item.text,
+                playbackPTS90k: playbackPTS
             )
             cues.append(cue)
             lastEndPTS = cue.endPTS90k
+            recentCommittedOutputTail = String((recentCommittedOutputTail + item.text).suffix(40))
+        }
+        if !originalText.isEmpty {
+            recentCommittedInputTail = String((recentCommittedInputTail + originalText).suffix(40))
         }
 
         // Only show genuinely uncommitted tail text in the "超前" preview row (never duplicate the line just committed!)

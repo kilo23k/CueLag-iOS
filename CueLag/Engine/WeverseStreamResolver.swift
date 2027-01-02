@@ -233,7 +233,8 @@ enum WeverseStreamResolver {
                 authToken: auth.accessToken,
                 cookiesHeader: auth.accessToken.map { "we2_access_token=\($0)" },
                 userAgent: webUserAgent,
-                referer: "https://weverse.io/"
+                referer: "https://weverse.io/",
+                isVerifiedMainStream: true
             )
             return .stream(source)
         }
@@ -293,7 +294,8 @@ enum WeverseStreamResolver {
                 poToken: nil,
                 cookiesHeader: nil,
                 userAgent: webUserAgent,
-                referer: "https://weverse.io/"
+                referer: "https://weverse.io/",
+                isVerifiedMainStream: true
             )
             return .stream(source)
         }
@@ -311,7 +313,8 @@ enum WeverseStreamResolver {
                 authToken: auth.accessToken,
                 cookiesHeader: auth.accessToken.map { "we2_access_token=\($0)" },
                 userAgent: webUserAgent,
-                referer: "https://weverse.io/"
+                referer: "https://weverse.io/",
+                isVerifiedMainStream: true
             )
             return .stream(source)
         }

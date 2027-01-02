@@ -95,6 +95,17 @@ enum SubtitleChunker {
         let totalMaxSec = Double(lines.count) * maxLineDurSec
         let effectiveSpanSec = min(max(rawSpanSec, totalMinSec), totalMaxSec)
 
+        // If a long interim held turnStartPTS90k far behind turnEndPTS90k, anchor the cue near turnEndPTS90k
+        // so short translations don't get stranded 5+ seconds in the past.
+        let effectiveSpan90k = UInt64((effectiveSpanSec * 90000.0).rounded())
+        let baseStartPTS90k: UInt64
+        if turnEndPTS90k > turnStartPTS90k && rawSpanSec > effectiveSpanSec {
+            let shifted = turnEndPTS90k > effectiveSpan90k ? (turnEndPTS90k - effectiveSpan90k) : 0
+            baseStartPTS90k = max(turnStartPTS90k, shifted)
+        } else {
+            baseStartPTS90k = turnStartPTS90k
+        }
+
         let weights = lines.map { max(4.0, Double(visualLength($0))) }
         let weightSum = weights.reduce(0.0, +)
 
@@ -104,7 +115,7 @@ enum SubtitleChunker {
         for (idx, line) in lines.enumerated() {
             let share = effectiveSpanSec * (weights[idx] / weightSum)
             let dur = min(max(share, minLineDurSec), maxLineDurSec)
-            let lineStart = turnStartPTS90k &+ UInt64((cursorSec * 90000.0).rounded())
+            let lineStart = baseStartPTS90k &+ UInt64((cursorSec * 90000.0).rounded())
             let lineEnd = lineStart &+ UInt64((dur * 90000.0).rounded())
             results.append(DistributedSubtitleLine(text: line, startPTS90k: lineStart, endPTS90k: lineEnd))
             cursorSec += dur

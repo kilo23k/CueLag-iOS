@@ -3,6 +3,8 @@ import UIKit
 
 struct RootTabView: View {
     @EnvironmentObject var settings: AppSettings
+    @EnvironmentObject var updateChecker: AppUpdateChecker
+    @Environment(\.scenePhase) private var scenePhase
     let coordinator: CueLagCoordinator
     @ObservedObject var shell: SessionShellState
     @State private var selectedTab: Int = 0
@@ -26,6 +28,16 @@ struct RootTabView: View {
                 CueLagPlayerView()
                     .environmentObject(settings)
                     .environmentObject(coordinator)
+            }
+            .task {
+                await updateChecker.checkIfNeeded(autoEnabled: settings.autoCheckForUpdates)
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase == .active {
+                    Task {
+                        await updateChecker.checkIfNeeded(autoEnabled: settings.autoCheckForUpdates)
+                    }
+                }
             }
     }
 

@@ -5,6 +5,7 @@ import SwiftUI
 struct CueLagApp: App {
     @StateObject private var settings = AppSettings()
     @StateObject private var coordinator = CueLagCoordinator()
+    @StateObject private var updateChecker = AppUpdateChecker()
 
     init() {
         configureAudioSession()
@@ -15,6 +16,7 @@ struct CueLagApp: App {
             RootTabView(coordinator: coordinator, shell: coordinator.shell)
                 .environmentObject(settings)
                 .environmentObject(coordinator)
+                .environmentObject(updateChecker)
                 .onOpenURL { incomingURL in
                     coordinator.handleIncomingSchemeURL(incomingURL, settings: settings)
                 }

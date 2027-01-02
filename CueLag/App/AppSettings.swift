@@ -69,6 +69,7 @@ enum StreamQualityPreference: String, CaseIterable, Identifiable {
 final class AppSettings: ObservableObject {
     private static let keychainService = "com.cuelag.ios.secrets"
     private static let keychainAccount = "gemini_api_key"
+    private static let customPacksDefaultsKey = "customGlossaryPacks"
 
     @Published var apiKey: String {
         didSet { Self.saveKeychain(value: apiKey) }
@@ -124,8 +125,33 @@ final class AppSettings: ObservableObject {
         didSet { UserDefaults.standard.set(glossaryText, forKey: "glossaryText") }
     }
 
+    /// Single-line contextual note for the current stream (guests, episode topic, jokes). Persists until cleared.
+    @Published var streamNote: String {
+        didSet { UserDefaults.standard.set(streamNote, forKey: "streamNote") }
+    }
+
+    /// User-created / AI-generated / imported custom glossary packs (compatible with CueLagUI 1.6 JSON).
+    @Published var customGlossaryPacks: [CustomGlossaryPack] {
+        didSet { Self.saveCustomPacks(customGlossaryPacks) }
+    }
+
     @Published var selectedPresetIDs: Set<String> {
         didSet { UserDefaults.standard.set(Array(selectedPresetIDs), forKey: "selectedPresetIDs") }
+    }
+
+    /// Tracks which app version's Home "What's New" card has been dismissed by the user.
+    @Published var dismissedWhatsNewVersion: String {
+        didSet { UserDefaults.standard.set(dismissedWhatsNewVersion, forKey: "dismissedWhatsNewVersion") }
+    }
+
+    /// Automatically checks GitHub Releases for newer CueLag-iOS versions on launch (throttled to 6h).
+    @Published var autoCheckForUpdates: Bool {
+        didSet { UserDefaults.standard.set(autoCheckForUpdates, forKey: "autoCheckForUpdates") }
+    }
+
+    /// Version skipped from the Home update banner (still accessible anytime in Settings -> About).
+    @Published var skippedUpdateVersion: String {
+        didSet { UserDefaults.standard.set(skippedUpdateVersion, forKey: "skippedUpdateVersion") }
     }
 
     var streamQuality: StreamQualityPreference {
@@ -181,9 +207,17 @@ final class AppSettings: ObservableObject {
         self.echoTargetLanguage = ud.object(forKey: "echoTargetLanguage") as? Bool ?? false
         self.glossaryText = ud.string(forKey: "glossaryText") ?? """
         # 額外自訂詞庫（一行一條，例如：原文 = 譯名）
-        # 可直接勾選上方 K-pop 預設詞庫包
+        # 可直接勾選上方預設或「我的詞庫」包
         """
-        let validIDs = Set(GlossaryPresets.all.map(\.id))
+        self.streamNote = ud.string(forKey: "streamNote") ?? ""
+        self.dismissedWhatsNewVersion = ud.string(forKey: "dismissedWhatsNewVersion") ?? ""
+        self.autoCheckForUpdates = ud.object(forKey: "autoCheckForUpdates") as? Bool ?? true
+        self.skippedUpdateVersion = ud.string(forKey: "skippedUpdateVersion") ?? ""
+
+        let loadedCustom = Self.loadCustomPacks()
+        self.customGlossaryPacks = loadedCustom
+
+        let validIDs = Set(GlossaryPresets.allPacks(customPacks: loadedCustom).map(\.id))
         let savedPresets = (ud.stringArray(forKey: "selectedPresetIDs") ?? ["kpop-general"]).filter { validIDs.contains($0) }
         self.selectedPresetIDs = Set(savedPresets)
     }
@@ -196,21 +230,58 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    func clearAllSelectedPresets() {
+        selectedPresetIDs.removeAll()
+    }
+
+    func upsertCustomPack(_ pack: CustomGlossaryPack, autoSelect: Bool = true) {
+        if let idx = customGlossaryPacks.firstIndex(where: { $0.id == pack.id }) {
+            customGlossaryPacks[idx] = pack
+        } else {
+            customGlossaryPacks.insert(pack, at: 0)
+        }
+        if autoSelect {
+            selectedPresetIDs.insert(pack.id)
+        }
+    }
+
+    func deleteCustomPack(id: String) {
+        customGlossaryPacks.removeAll { $0.id == id }
+        selectedPresetIDs.remove(id)
+    }
+
+    func importCustomPacks(_ packs: [CustomGlossaryPack], autoSelect: Bool = true) {
+        for pack in packs {
+            upsertCustomPack(pack, autoSelect: autoSelect)
+        }
+    }
+
+    func selectedPresets() -> [GlossaryPreset] {
+        GlossaryPresets.allPacks(customPacks: customGlossaryPacks)
+            .filter { selectedPresetIDs.contains($0.id) }
+    }
+
+    func detectUnselectedPresets(urlString: String?, title: String?) -> [GlossaryPreset] {
+        let matchedIDs = GlossaryPresets.detectMatchingPresetIDs(
+            urlString: urlString,
+            title: title,
+            customPacks: customGlossaryPacks
+        ).filter { !selectedPresetIDs.contains($0) }
+
+        guard !matchedIDs.isEmpty else { return [] }
+        let lookup = Dictionary(
+            uniqueKeysWithValues: GlossaryPresets.allPacks(customPacks: customGlossaryPacks).map { ($0.id, $0) }
+        )
+        return matchedIDs.compactMap { lookup[$0] }
+    }
+
     func buildSystemInstruction() -> String {
-        var glossaryBlocks: [String] = []
-
-        for preset in GlossaryPresets.all where selectedPresetIDs.contains(preset.id) {
-            glossaryBlocks.append(preset.entries)
-        }
-
-        let cleanedCustom = glossaryText
-            .split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
-            .joined(separator: "\n")
-        if !cleanedCustom.isEmpty {
-            glossaryBlocks.append(cleanedCustom)
-        }
+        let payload = GlossaryPresets.buildCombinedGlossaryPayload(
+            selectedPresetIDs: selectedPresetIDs,
+            customPacks: customGlossaryPacks,
+            customTerms: glossaryText
+        )
+        let mergedEntries = GlossaryPresets.mappingsToEntries(payload.mappings)
 
         let langName = targetLanguage.displayName
         var instruction = """
@@ -221,10 +292,30 @@ final class AppSettings: ObservableObject {
         - Preserve fan names, member names, and proper nouns accurately.
         """
 
-        if !glossaryBlocks.isEmpty {
-            instruction += "\n\nAlways follow this terminology & name glossary:\n" + glossaryBlocks.joined(separator: "\n")
+        let trimmedNote = streamNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedNote.isEmpty {
+            instruction += "\n\nCurrent livestream context / note (use to disambiguate guests, topics, and references):\n\(trimmedNote)"
+        }
+
+        if !mergedEntries.isEmpty {
+            instruction += "\n\nAlways follow this terminology & name glossary:\n\(mergedEntries)"
         }
         return instruction
+    }
+
+    // MARK: - Custom Packs Persistence
+
+    private static func saveCustomPacks(_ packs: [CustomGlossaryPack]) {
+        guard let data = try? JSONEncoder().encode(packs) else { return }
+        UserDefaults.standard.set(data, forKey: customPacksDefaultsKey)
+    }
+
+    private static func loadCustomPacks() -> [CustomGlossaryPack] {
+        guard let data = UserDefaults.standard.data(forKey: customPacksDefaultsKey),
+              let decoded = try? JSONDecoder().decode([CustomGlossaryPack].self, from: data) else {
+            return []
+        }
+        return decoded
     }
 
     // MARK: - Keychain Helpers
